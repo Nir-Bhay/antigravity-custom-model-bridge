@@ -123,7 +123,7 @@ are supported in configuration but do not have a separate editor control.
 | `compactionReasoningEffort` | Optional `none`, `minimal`, `low`, `medium`, `high`, or `xhigh` for recognized IDE continuation summaries only. Omit to keep normal model settings. See [compaction effort](#compaction-effort). |
 | `compactionThresholdPercent` | Optional integer `10`–`90` for the native IDE checkpoint threshold. Requires an explicit, accurate `contextWindow`; blank inherits IDE behavior. See [compaction threshold](#compaction-threshold). |
 | `thinkingBudget` | Nonnegative token budget for supported Google/Anthropic requests. For Anthropic, `0` disables thinking; otherwise use at least `1024` and less than the output limit. |
-| `maxOutputTokens`, `contextWindow` | Positive token limits. If both exist, output must be smaller than context. Limits cannot enlarge the upstream model's capacity. |
+| `maxOutputTokens`, `contextWindow` | Positive token limits. If both exist, output must be smaller than context. Limits cannot enlarge the upstream model's capacity. `maxOutputTokens` is a **cap**, not a fixed budget: a per-turn request below it is honored, a request above it is clamped, and the value is also reserved from the input budget. See [turns cut at the output limit](#turns-cut-at-the-output-limit). |
 | `timeout` | Per-attempt timeout in milliseconds; default `120000`. |
 | `idleTimeout`, `retryBudgetMs` | JSON/import: idle timeout (default `30000`) and overall retry/fallback time budget. Without an override, the latter is at least `120000` or the configured timeout, whichever is larger. |
 | `maxRetries` | Integer `0`–`5`, default `3`. Time budgets can stop attempts earlier. |
@@ -134,6 +134,7 @@ are supported in configuration but do not have a separate editor control.
 | `systemPrompt` | Text of up to 20000 characters added after Antigravity's own system instruction for this model, for example `Always answer in Turkish.` Antigravity's instruction is never replaced, because it carries the agent and tool rules. Each fallback model uses its own prompt. Counts toward the context window. |
 | `rawUrl` | Use the exact request URL instead of protocol path normalization. |
 | `supportsVision`, `supportsThinking` | Advertised capability overrides. Thinking capability is JSON/import; these flags do not add upstream capabilities. |
+| `redirectNativeSubagents` | Optional boolean, off by default. When on, a subagent that asks for `flash_lite`, `flash`, or `pro` runs on this model instead of leaving the proxy for Google. See [subagent model selection](#subagent-model-selection). |
 | `allowUnauthorized` | Disable certificate verification for this model only; leave false for normal endpoints. |
 | `gateway` | JSON/import: marks an imported gateway route and forwards conversation identity for gateway sessions. Set automatically by **Import model aliases**. |
 | `googleAccounts`, `googleProject`, `googlePool` | Cloud Code accounts, optional default project, and account-selection settings; see below. |
@@ -165,6 +166,35 @@ When at least one enabled model opts in, the local proxy intercepts `/v1internal
 **AICode-routed accounts:** Accounts that Google routes to AICode fetch experiment flags directly from `aicode.googleapis.com` rather than the Cloud Code endpoint, so the native Orchestrator and Executor dropdowns will not list custom models on those accounts.
 
 Status: on standalone 2.36.0 with an AICode-routed account, saving `nativeRoles` and the proxy intercepting `listExperiments` were confirmed. That the dropdowns list the model and route a turn to it on a Cloud Code-routed account has not been checked live yet; please report the result.
+
+## Turns cut at the output limit
+
+A provider can stop a turn at the output budget while the model is still thinking.
+The old behaviour reported that as a clean `STOP`, so Antigravity rendered the
+turn as finished and the agent sat at "Planning next moves" until the user typed
+`continue`. The proxy now handles it in three steps:
+
+1. `finish_reason: "length"` and Anthropic's `stop_reason: "max_tokens"` are
+   reported as `MAX_TOKENS`, never as `STOP`.
+2. The terminal marker of that candidate is held back. The visible text is
+   forwarded, but the client is not told the turn ended.
+3. The turn resumes inside the same response: the partial output is appended as
+   a `model` turn plus a continue instruction, and the request is retried. A
+   resume does not consume a retry and extends the deadline.
+
+At most three resumes happen per turn. After that the proxy reports `MAX_TOKENS`
+honestly so the cut is visible instead of silent. Only a streamed turn can
+resume, and a turn that already produced a complete tool call is never resumed,
+because the call is the finished work.
+
+`GET /metrics` counts resumes as `continuations`. A non-zero value with no user
+complaints is normal: it means the guard did its job.
+
+Keep `maxOutputTokens` generous enough for a thinking-heavy turn to reach a tool
+call. A cap that is too small makes every turn cut and resume, which is slower
+than one larger turn. The value is also reserved from the input budget, so a cap
+of half the context window throws away half the history. A quarter is a safer
+starting point.
 
 ## Compaction threshold
 
@@ -311,6 +341,36 @@ The native values `inherit`, `flash_lite`, `flash`, and `pro` remain available.
 including a custom model selected for that subagent. Explicit native tiers keep
 Antigravity's own tier selection. Unknown, ambiguous, or disabled custom model
 selections produce an error instead of silently choosing another model.
+
+> [!IMPORTANT]
+> On an install with no usable Google quota, `flash_lite`, `flash` and `pro` call
+> Google directly and fail with `RESOURCE_EXHAUSTED`. A subagent also spends
+> roughly four times the quota of a normal turn. Use `inherit` so the child runs
+> on the same custom model as the parent. The proxy rewrites the `Model`
+> description in the `invoke_subagent` schema to say this, but it does not
+> rewrite an explicit tier by default, because that would break the documented
+> contract above.
+
+To make an explicit tier work anyway, opt the parent model in with
+`redirectNativeSubagents`:
+
+```json
+{
+  "redirectNativeSubagents": true
+}
+```
+
+With the flag on, a `flash_lite`, `flash` or `pro` request from a subagent of a
+custom-model parent is rewritten to `inherit` and routed to that parent's model.
+The agent still sees its own choice reflected in the tool call, and the child
+runs instead of failing. The flag only applies when the parent already runs on a
+configured custom model; a native Gemini parent keeps the tier untouched,
+because there is no custom model to redirect to. Custom model names in
+`Subagents[].Model` are unaffected.
+
+A redirect is not a silent override for everyone. It is per model and off by
+default, so an explicit tier choice still reaches Google when the model has not
+asked for this.
 
 The proxy gives each custom-model spawn its own temporary routing marker. The
 child's first request can select its model before the parent receives the tool

@@ -12,6 +12,12 @@ export interface SubagentRoutingContext {
     modelName?: string;
     /** The incoming HTTP request's matched custom model before subagent override. */
     httpModelName?: string;
+    /**
+     * Opt-in: a built-in Google tier (flash_lite/flash/pro) would leave this proxy and
+     * spend Google quota. When the conversation already runs on a configured model,
+     * inherit that model instead so the subagent actually works.
+     */
+    redirectNativeTiers?: boolean;
 }
 /**
  * Bridge the IDE's fixed subagent tiers at the common Gemini boundary. Provider
@@ -40,7 +46,9 @@ export declare class SubagentRoutingBridge {
     private requireBoundModel;
     private validateBinding;
     private bind;
-    prepareRequest(body: GeminiBody, resolve: SubagentModelResolver, requestModelName?: string): {
+    prepareRequest(body: GeminiBody, resolve: SubagentModelResolver, requestModelName?: string, options?: {
+        redirectNativeTiers?: boolean;
+    }): {
         body: GeminiBody;
         context: SubagentRoutingContext;
         modelName?: string;

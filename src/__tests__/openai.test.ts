@@ -596,13 +596,13 @@ describe('mapOpenAIToGemini', () => {
     expect(result.usageMetadata!.totalTokenCount).toBe(0);
   });
 
-  it('should handle finish_reason other than stop', () => {
+  it('reports a provider output-limit cut as MAX_TOKENS instead of a clean finish', () => {
     const res = {
       choices: [{ message: { content: 'truncated...' }, finish_reason: 'length' }],
       usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
     };
     const result = mapOpenAIToGemini(res, 'gpt-4o');
-    expect(result.candidates[0].finishReason).toBe('OTHER');
+    expect(result.candidates[0].finishReason).toBe('MAX_TOKENS');
   });
 });
 
@@ -738,6 +738,44 @@ describe('mapOpenAIChunkToGemini', () => {
     );
     expect(result).not.toBeNull();
     expect(result!.finishReason).toBe('STOP');
+  });
+
+  it('reports a streamed output-limit cut with no tool call as MAX_TOKENS', () => {
+    mapOpenAIChunkToGemini(
+      {
+        id: 'stream_cut',
+        choices: [{ delta: { reasoning_content: 'still deciding what to do' }, index: 0 }],
+      },
+      'gpt-4o',
+    );
+    const result = mapOpenAIChunkToGemini(
+      { id: 'stream_cut', choices: [{ delta: {}, finish_reason: 'length', index: 0 }] },
+      'gpt-4o',
+    );
+    expect(result).not.toBeNull();
+    expect(result!.finishReason).toBe('MAX_TOKENS');
+  });
+
+  it('still emits a complete tool call when the provider cuts the turn at the limit', () => {
+    mapOpenAIChunkToGemini(
+      {
+        id: 'stream_cut_call',
+        choices: [
+          {
+            delta: { tool_calls: [{ index: 0, id: 'c9', function: { name: 'read', arguments: '{"path":"/f"}' } }] },
+            index: 0,
+          },
+        ],
+      },
+      'gpt-4o',
+    );
+    const result = mapOpenAIChunkToGemini(
+      { id: 'stream_cut_call', choices: [{ delta: {}, finish_reason: 'length', index: 0 }] },
+      'gpt-4o',
+    );
+    expect(result).not.toBeNull();
+    expect(result!.finishReason).toBe('STOP');
+    expect(result!.content!.parts!.some((part) => part.functionCall?.name === 'read')).toBe(true);
   });
 
   it('should return null for empty choice', () => {

@@ -248,16 +248,23 @@ export function applyRequestOptions(
   if (format === 'google') {
     delete result.stream;
     const generation = { ...((result.generationConfig as Record<string, unknown>) || {}) };
-    if (model.maxOutputTokens !== undefined) generation.maxOutputTokens = model.maxOutputTokens;
+    const requested = Number(generation.maxOutputTokens);
+    // The configured value is a cap, not a replacement. Antigravity sizes the budget per
+    // turn; overwriting it can cut a long agent turn mid-thought.
+    if (model.maxOutputTokens !== undefined)
+      generation.maxOutputTokens = Number.isFinite(requested) && requested > 0
+        ? Math.min(requested, model.maxOutputTokens)
+        : model.maxOutputTokens;
     if (compactionEffort === undefined && model.thinkingBudget !== undefined)
       generation.thinkingConfig = { thinkingBudget: model.thinkingBudget };
     result.generationConfig = generation;
   } else {
     result.stream = stream;
     if (model.maxOutputTokens !== undefined) {
-      if (format === 'openai' && result.max_completion_tokens !== undefined)
-        result.max_completion_tokens = model.maxOutputTokens;
-      else result.max_tokens = model.maxOutputTokens;
+      const key = format === 'openai' && result.max_completion_tokens !== undefined ? 'max_completion_tokens' : 'max_tokens';
+      const requested = Number(result[key]);
+      result[key] =
+        Number.isFinite(requested) && requested > 0 ? Math.min(requested, model.maxOutputTokens) : model.maxOutputTokens;
     }
     if (compactionEffort === undefined && format === 'openai' && model.reasoningEffort !== undefined)
       result.reasoning_effort = model.reasoningEffort;

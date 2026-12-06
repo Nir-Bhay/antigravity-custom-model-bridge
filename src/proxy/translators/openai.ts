@@ -523,7 +523,10 @@ export function mapOpenAIToGemini(
   const parts: GeminiPart[] = [];
   if (reasoning) parts.push({ text: reasoning, thought: true });
   if (text) parts.push({ text });
-  const finishReason = choice?.finish_reason === 'stop' ? 'STOP' : 'OTHER';
+  // `length` is a provider-side cut at the output budget, not a finished turn. Reporting
+  // it as STOP silently ends an agent turn mid-task.
+  const finishReason =
+    choice?.finish_reason === 'stop' ? 'STOP' : choice?.finish_reason === 'length' ? 'MAX_TOKENS' : 'OTHER';
   return {
     candidates: [{ content: { parts, role: 'model' }, finishReason, index: 0 }],
     usageMetadata: {
@@ -626,6 +629,10 @@ export function mapOpenAIChunkToGemini(
   if (finishReason === 'stop' || finishReason === 'length') {
     // Check for pending native tool_calls before closing stream
     const pendingToolCalls = Object.values(context.toolCalls).filter((tc) => tc.name && tc.arguments);
+    // `length` means the provider cut the turn at its output budget. A complete tool
+    // call is still actionable, but a thought-only or prose-only tail is not: reporting
+    // it as STOP makes the agent believe the turn finished and go idle mid-task.
+    const truncated = finishReason === 'length';
     if (pendingToolCalls.length > 0) {
       const parts: GeminiPart[] = pendingToolCalls.map((tc) => {
         let args: ToolCallArgs = {};
@@ -652,9 +659,16 @@ export function mapOpenAIChunkToGemini(
         return { functionCall: { name: translated.name, args: translated.args as Record<string, unknown>, id: tc.id } };
       });
       activeStreamContexts.delete(streamId);
-      return { content: { parts: [...completionParts, ...parts], role: 'model' }, finishReason: 'STOP', index: 0 };
+      return {
+        content: { parts: [...completionParts, ...parts], role: 'model' },
+        finishReason: 'STOP',
+        index: 0,
+      };
     }
     activeStreamContexts.delete(streamId);
+    // Incomplete tool arguments are dropped above, so a truncated turn can also carry
+    // a half-accumulated call. Surface the truncation instead of a silent STOP.
+    if (truncated) return { content: { parts: completionParts, role: 'model' }, finishReason: 'MAX_TOKENS', index: 0 };
     return { content: { parts: completionParts, role: 'model' }, finishReason: 'STOP', index: 0 };
   }
 

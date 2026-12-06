@@ -2,6 +2,20 @@
 
 Release history preserved from the project README. Historical entries describe the behavior of their release; see [compatibility and recovery](docs/compatibility.md) for current installation guidance.
 
+### Unreleased — Subagent quota
+
+- A subagent that asks for a built-in `flash_lite`, `flash` or `pro` tier leaves the proxy and calls Google directly, which fails with `RESOURCE_EXHAUSTED` on an install with no quota left. A saved model can now opt in with `redirectNativeSubagents` to run such a child on itself instead. The tier is rewritten to `inherit` and routed to the parent's model, so the subagent runs instead of dying on quota.
+- The redirect is off by default and per model. An explicit tier is still the caller's choice, and a native Gemini parent has no custom model to redirect to, so both keep the tier untouched.
+
+### Unreleased — Turns cut at the output limit
+
+- A turn the provider cut at its output budget no longer ends as if it were complete. `finish_reason: "length"` and Anthropic's `stop_reason: "max_tokens"` are reported as `MAX_TOKENS` instead of `STOP`, which is what left the agent sitting at "Planning next moves" until the user typed `continue`.
+- The cut turn resumes inside the same response. Its visible output is forwarded, the terminal marker is held back, and the request continues with that output plus a continue instruction. A resume does not consume a retry and extends the deadline. At most three resumes happen per turn; after that the cut is reported honestly. A turn that already produced a complete tool call is never resumed.
+- `maxOutputTokens` is a cap, not a replacement. A per-turn request below it is honored, a request above it is clamped, and the reserved input budget now matches the value actually requested. Overwriting the per-turn budget with the configured cap was what spent a whole allowance on reasoning and cut the turn before any tool call.
+- `GET /metrics` counts resumes as `continuations`. The proxy logs `[Proxy] Turn cut at the output limit; resuming (n/3) on <model>`, and closes a stream that fails after partial output with a `MAX_TOKENS` candidate instead of an `event: error` that discarded the streamed turn.
+- `GET /diagnostics` is now routed. It existed as a module but was never reachable over HTTP.
+- Google rate-limit guidance states the reset window as a duration or a wall-clock time instead of "respect the delay". A weekly quota now reads as an actual date.
+
 ### Unreleased — Orchestrator and Executor dropdowns (opt-in)
 
 - A saved model can opt into Antigravity's native **Orchestrator Model** and **Executor Model** dropdowns with `nativeRoles` (`orchestrator`, `executor` or both), set under **Advanced settings** or in JSON. It is off by default (#75, #80).

@@ -108,6 +108,7 @@ function requestModels(
     './modelStore': { readModelConfig: () => models },
     './cryptoStore': { decryptModels: (value: unknown) => value, removePlaintextBackup: () => false },
     './schemaValidator': { validateCustomModel },
+    './diagnostics': { getDiagnostics: () => ({ success: true, requests: [] }) },
     './proxy/loopbackSecurity': loopbackSecurity,
     './proxy/listen': {},
   };

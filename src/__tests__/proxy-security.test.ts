@@ -125,6 +125,7 @@ async function fixture(options: ProxyStartOptions = {}, overrides: Record<string
     './proxy/googlePoolFailover': googlePoolFailover,
     './proxy/nativeSubagentResponse': nativeSubagentResponse,
     './proxy/cloudCodeRouting': {},
+    './diagnostics': { getDiagnostics: () => ({ success: true, requests: [] }) },
     './proxy/loopbackSecurity': loopbackSecurity,
     './proxy/listen': {
       getRequiredProxyPort: () => undefined,

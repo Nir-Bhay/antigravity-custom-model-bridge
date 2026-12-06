@@ -118,6 +118,7 @@ async function proxyFixture(
       decryptString: (value: string) => value,
       removePlaintextBackup: () => false,
     },
+    './diagnostics': { getDiagnostics: () => ({ success: true, requests: [] }) },
     './proxy/loopbackSecurity': loopbackSecurity,
     './proxy/listen': {
       getRequiredProxyPort: () => undefined,

@@ -12,6 +12,7 @@ interface CustomModelEntry {
   apiFormat?: string;
   enabled?: boolean;
   nativeRoles?: ('orchestrator' | 'executor')[];
+  redirectNativeSubagents?: boolean;
   allowUnauthorized?: boolean;
   encrypted?: boolean;
   [key: string]: unknown;
@@ -1675,6 +1676,23 @@ window.addEventListener('DOMContentLoaded', () => {
           'Optional opt-in to advertise this model in the native Orchestrator Model and/or Executor Model dropdowns on CCPA-routed accounts. Accounts routed to AICode do not list custom models in those dropdowns.',
         ),
       );
+      const subagentRedirect = selectField(
+        advancedGrid,
+        'Subagent native tiers',
+        'agy-subagent-redirect',
+        [
+          ['false', 'Keep the requested tier (default)'],
+          ['true', 'Run them on this model'],
+        ],
+        String(existing?.redirectNativeSubagents === true),
+      );
+      advancedGrid.append(
+        element(
+          'p',
+          'agy-muted',
+          'A subagent that asks for flash, flash_lite or pro calls Google directly and fails with a quota error on an install with none left. Run them on this model instead to keep the subagent working. Only applies when this model is the parent conversation model.',
+        ),
+      );
       advanced.append(advancedGrid);
       const fallbacks = field(
         advanced,
@@ -1729,6 +1747,8 @@ window.addEventListener('DOMContentLoaded', () => {
       discoverySearch.placeholder = 'Filter by model name or ID';
       discoverySearch.addEventListener('input', () => showChoices());
       let choices: ModelChoice[] = [];
+      let filterNewOnly = false;
+      let filterFreeOnly = false;
       const selected = new Set<string>();
       function hasWorkersAuthentication(customHeaders?: Record<string, unknown>): boolean {
         const authentication = Object.fromEntries(
@@ -1844,6 +1864,7 @@ window.addEventListener('DOMContentLoaded', () => {
           extraBody: readJson(extraBody, 'Additional request fields'),
           systemPrompt: systemPrompt.value.trim() || undefined,
           supportsVision: vision.value === '' ? undefined : vision.value === 'true',
+          redirectNativeSubagents: subagentRedirect.value === 'true',
           rawUrl: rawUrl.value === 'true',
           allowUnauthorized: tls.value === 'true',
           circuitBreaker:
@@ -1866,9 +1887,18 @@ window.addEventListener('DOMContentLoaded', () => {
         discoveryFilter.hidden = !choices.length;
         if (!choices.length) return;
         const query = discoverySearch.value.trim().toLowerCase();
-        const visible = choices.filter((model) =>
-          `${model.displayName || ''} ${model.id}`.toLowerCase().includes(query),
+        const savedIds = new Set(
+          modelList
+            .filter((model) => model.provider === provider.value && model.apiUrl === apiUrl.value.trim())
+            .map((model) => model.externalModelName),
         );
+        const visible = choices.filter((model) => {
+          const text = `${model.displayName || ''} ${model.id}`.toLowerCase();
+          if (query && !text.includes(query)) return false;
+          if (filterNewOnly && savedIds.has(model.id)) return false;
+          if (filterFreeOnly && !/(?:^|[:/\-])free\b|\bfree\b/i.test(text)) return false;
+          return true;
+        });
         const toolbar = element('div', 'agy-actions');
         const count = element(
           'span',
@@ -1878,7 +1908,7 @@ window.addEventListener('DOMContentLoaded', () => {
         toolbar.append(
           count,
           button(
-            query ? 'Select filtered' : 'Select all',
+            query || filterNewOnly || filterFreeOnly ? 'Select filtered' : 'Select all',
             () => {
               for (const model of visible) selected.add(model.id);
               showChoices();
@@ -1889,6 +1919,22 @@ window.addEventListener('DOMContentLoaded', () => {
             'Clear selection',
             () => {
               selected.clear();
+              showChoices();
+            },
+            status,
+          ),
+          button(
+            filterNewOnly ? 'New only: On' : 'New only',
+            () => {
+              filterNewOnly = !filterNewOnly;
+              showChoices();
+            },
+            status,
+          ),
+          button(
+            filterFreeOnly ? 'Free only: On' : 'Free only',
+            () => {
+              filterFreeOnly = !filterFreeOnly;
               showChoices();
             },
             status,
@@ -1906,13 +1952,11 @@ window.addEventListener('DOMContentLoaded', () => {
             else selected.delete(model.id);
             count.textContent = `${visible.length} of ${choices.length} models · ${selected.size} selected`;
           });
+          const baseLabel =
+            model.displayName && model.displayName !== model.id ? `${model.displayName} · ${model.id}` : model.id;
           label.append(
             checkbox,
-            element(
-              'span',
-              '',
-              model.displayName && model.displayName !== model.id ? `${model.displayName} · ${model.id}` : model.id,
-            ),
+            element('span', '', savedIds.has(model.id) ? `${baseLabel} (added)` : baseLabel),
           );
           discovery.append(label);
         }
@@ -1945,8 +1989,11 @@ window.addEventListener('DOMContentLoaded', () => {
             requireSuccess(result);
             choices = result.models || [];
             discoverySearch.value = '';
+            filterNewOnly = false;
+            filterFreeOnly = false;
             selected.clear();
             showChoices();
+            if (choices.length) discoverySearch.focus();
             setStatus(
               status,
               choices.length
@@ -1967,49 +2014,48 @@ window.addEventListener('DOMContentLoaded', () => {
           true,
         ),
       );
-      body.append(actions, discoveryFilter, discovery);
-      body.append(
-        button(
-          'Add selected',
-          async () => {
-            if (!selected.size) throw new Error('Select at least one model from the fetched list.');
-            let saved = 0;
-            for (const choice of choices.filter((model) => selected.has(model.id))) {
-              const prior = modelList.find(
-                (model) =>
-                  model.provider === provider.value &&
-                  model.apiUrl === apiUrl.value.trim() &&
-                  model.externalModelName === choice.id,
-              );
-              const config = modelConfig(
-                choice.id,
-                choice.displayName || choice.id,
-                prior?.name || uniqueName(`models/${provider.value}/${choice.id}`),
-              );
-              // Prefer explicit form overrides; otherwise retain the catalog's advertised limits/capabilities.
-              for (const key of ['contextWindow', 'maxOutputTokens', 'supportsVision', 'supportsThinking'] as const) {
-                if (config[key] === undefined && choice[key] !== undefined) config[key] = choice[key];
-              }
-              if (
-                typeof config.contextWindow === 'number' &&
-                typeof config.maxOutputTokens === 'number' &&
-                config.maxOutputTokens >= config.contextWindow &&
-                !maxOutput.value.trim()
-              ) {
-                config.maxOutputTokens = config.contextWindow > 1 ? config.contextWindow - 1 : undefined;
-              }
-              delete config.originalName;
-              if (prior) config.originalName = prior.name;
-              else if (existing?.name) config.copyFrom = existing.name;
-              requireSuccess(await storageAPI.saveCustomModel(config));
-              saved++;
+      const addSelectedButton = button(
+        'Add selected',
+        async () => {
+          if (!selected.size) throw new Error('Select at least one model from the fetched list.');
+          let saved = 0;
+          for (const choice of choices.filter((model) => selected.has(model.id))) {
+            const prior = modelList.find(
+              (model) =>
+                model.provider === provider.value &&
+                model.apiUrl === apiUrl.value.trim() &&
+                model.externalModelName === choice.id,
+            );
+            const config = modelConfig(
+              choice.id,
+              choice.displayName || choice.id,
+              prior?.name || uniqueName(`models/${provider.value}/${choice.id}`),
+            );
+            // Prefer explicit form overrides; otherwise retain the catalog's advertised limits/capabilities.
+            for (const key of ['contextWindow', 'maxOutputTokens', 'supportsVision', 'supportsThinking'] as const) {
+              if (config[key] === undefined && choice[key] !== undefined) config[key] = choice[key];
             }
-            await modelsChanged();
-            setStatus(status, `Saved ${saved} models.`);
-          },
-          status,
-        ),
+            if (
+              typeof config.contextWindow === 'number' &&
+              typeof config.maxOutputTokens === 'number' &&
+              config.maxOutputTokens >= config.contextWindow &&
+              !maxOutput.value.trim()
+            ) {
+              config.maxOutputTokens = config.contextWindow > 1 ? config.contextWindow - 1 : undefined;
+            }
+            delete config.originalName;
+            if (prior) config.originalName = prior.name;
+            else if (existing?.name) config.copyFrom = existing.name;
+            requireSuccess(await storageAPI.saveCustomModel(config));
+            saved++;
+          }
+          await modelsChanged();
+          setStatus(status, `Saved ${saved} models.`);
+        },
+        status,
       );
+      if (mode === 'discover') advanced.before(actions, discoveryFilter, discovery, addSelectedButton);
+      else body.append(actions, discoveryFilter, discovery, addSelectedButton);
       provider.addEventListener('change', () => {
         apiUrl.value = preset().defaultUrl;
         apiFormat.value = preset().apiFormat;

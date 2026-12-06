@@ -302,6 +302,10 @@ function mapAnthropicChunkToGemini(chunk, modelName, streamKey, toolSchemas) {
     }
     if (type === 'message_delta') {
         const delta = chunk.delta;
+        // Anthropic can report the output-limit cut on this event and then send a bare
+        // message_stop. Remember it: a cut turn must not be reported as a clean finish.
+        if (delta?.stop_reason === 'max_tokens')
+            context.cutAtLimit = true;
         if (delta?.stop_reason === 'tool_use') {
             const parts = Object.values(context.toolCalls).map((tc) => {
                 let args = {};
@@ -334,7 +338,12 @@ function mapAnthropicChunkToGemini(chunk, modelName, streamKey, toolSchemas) {
         }
     }
     if (type === 'message_stop') {
+        const cut = context.cutAtLimit === true;
         shared_1.activeStreamContexts.delete(streamId);
+        // A cut leaves any in-flight tool_use block with partial JSON. Drop it and report
+        // the truncation so the caller resumes instead of ending the turn.
+        if (cut)
+            return { content: { parts: [], role: 'model' }, finishReason: 'MAX_TOKENS', index: 0 };
         return { content: { parts: [], role: 'model' }, finishReason: 'STOP', index: 0 };
     }
     return null;

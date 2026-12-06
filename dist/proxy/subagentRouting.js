@@ -12,7 +12,10 @@ class SubagentRoutingError extends Error {
 exports.SubagentRoutingError = SubagentRoutingError;
 const TIERS = new Set(['inherit', 'flash_lite', 'flash', 'pro']);
 const MARKER = /\[antigravity-subagent-route:([0-9a-f-]{36})\]/g;
-const DESCRIPTION = 'Model for this subagent: inherit (default), flash_lite, flash, or pro, or the exact saved name of an enabled custom model configured in Antigravity. Display labels and unconfigured model names are not accepted.';
+const DESCRIPTION = 'Model for this subagent. Use "inherit" so the subagent runs on the same model as this conversation. Native Google tiers flash, flash_lite and pro call Google directly and fail with a quota error on this install, so do not use them. An exact saved name of an enabled custom model works too; display labels do not.';
+// When the parent opted into redirectNativeSubagents, a tier no longer leaves the proxy,
+// so the warning above would be wrong. Say what actually happens instead.
+const REDIRECTED_DESCRIPTION = 'Model for this subagent. "inherit" runs the subagent on the same model as this conversation, and so does a native tier (flash, flash_lite, pro), which is redirected to it. An exact saved name of an enabled custom model works too; display labels do not.';
 function object(value) {
     return value && typeof value === 'object' && !Array.isArray(value) ? value : undefined;
 }
@@ -242,7 +245,7 @@ class SubagentRoutingBridge {
             touched: this.now(),
         });
     }
-    prepareRequest(body, resolve, requestModelName) {
+    prepareRequest(body, resolve, requestModelName, options) {
         this.prune();
         const prepared = clone(body);
         const conversation = identifier(object(prepared.labels)?.cascade_id) ?? identifier(prepared.conversationId);
@@ -251,6 +254,7 @@ class SubagentRoutingBridge {
             stable: Boolean(conversation),
             requestId: (0, crypto_1.randomUUID)(),
             httpModelName: requestModelName,
+            redirectNativeTiers: options?.redirectNativeTiers === true,
         };
         const contents = prepared.contents || [];
         const firstUser = contents.findIndex((content) => content.role === 'user' &&
@@ -306,14 +310,16 @@ class SubagentRoutingBridge {
             }
         }
         this.restoreHistory(prepared, context);
-        this.relaxTools(prepared);
+        this.relaxTools(prepared, context);
         this.prune();
         context.modelName = modelName;
         return { body: prepared, context, modelName };
     }
-    relaxTools(body) {
+    relaxTools(body, context) {
         if (!Array.isArray(body.tools))
             return;
+        // A redirecting parent makes a tier work, so the schema must not warn against it.
+        const description = context.redirectNativeTiers ? REDIRECTED_DESCRIPTION : DESCRIPTION;
         for (const group of body.tools) {
             const declarations = object(group)?.functionDeclarations;
             if (!Array.isArray(declarations))
@@ -333,14 +339,14 @@ class SubagentRoutingBridge {
                         object(object(object(array?.items)?.properties)?.model);
                     if (arrayModel) {
                         delete arrayModel.enum;
-                        arrayModel.description = DESCRIPTION;
+                        arrayModel.description = description;
                         changed = true;
                     }
                     // Flat form: parameters.properties.Model
                     const directModel = object(object(parameters.properties)?.Model) ?? object(object(parameters.properties)?.model);
                     if (directModel) {
                         delete directModel.enum;
-                        directModel.description = DESCRIPTION;
+                        directModel.description = description;
                         changed = true;
                     }
                     if (changed)
@@ -510,8 +516,28 @@ class SubagentRoutingBridge {
                 throw new SubagentRoutingError('A subagent Model must be a built-in tier or an exact configured model name.', 400);
             const selector = typeof rawModel === 'string' ? rawModel.trim() : '';
             const inherited = (!selector || selector === 'inherit') && context.modelName;
-            if (!inherited && (!selector || TIERS.has(selector)))
+            // The parent's model can arrive two ways: a routing marker on the child prompt fills
+            // modelName, while a request that was already resolved to a custom model fills
+            // httpModelName. Both mean "this parent runs on a configured model".
+            const parentModel = context.modelName ?? context.httpModelName;
+            const redirectable = Boolean(parentModel) && Boolean(resolve(parentModel));
+            if (!inherited && (!selector || TIERS.has(selector))) {
+                // Opt-in: a built-in Google tier leaves the proxy and spends Google quota, which
+                // fails outright when the install has none left. Redirect it to the parent's
+                // configured model so the subagent actually runs. Only when the parent already
+                // runs on a custom model and the model opted in; otherwise keep the tier.
+                if (context.redirectNativeTiers && selector && TIERS.has(selector) && redirectable) {
+                    const prompt = entry.Prompt ?? entry.prompt;
+                    if (typeof prompt !== 'string')
+                        throw new SubagentRoutingError('Custom-model subagents require a text Prompt for safe routing.', 400);
+                    return {
+                        selector: rawModel,
+                        modelName: this.requireBoundModel(parentModel, resolve),
+                        inherited: true,
+                    };
+                }
                 return {};
+            }
             const rawPrompt = entry.Prompt ?? entry.prompt;
             if (typeof rawPrompt !== 'string')
                 throw new SubagentRoutingError('Custom-model subagents require a text Prompt for safe routing.', 400);

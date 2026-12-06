@@ -140,6 +140,7 @@ describe('native subagent response transport', () => {
 
   it('bounds decompressed JSON instead of compressed wire size', async () => {
     const downstream = new Response();
+    // Compressing 16 MB of JSON is real work, so this one needs more than the default budget.
     const tooLarge = gzipSync(Buffer.from(JSON.stringify({ text: 'x'.repeat(16 * 1024 * 1024) })));
     await forwardNativeGeneration(
       incoming(Readable.from([tooLarge]), 'application/json', 'gzip'),
@@ -149,7 +150,7 @@ describe('native subagent response transport', () => {
     );
     expect(downstream.statusCode).toBe(502);
     expect(downstream.body).not.toContain('xxxx');
-  });
+  }, 30_000);
 
   it('bounds an unterminated SSE event while allowing earlier events to stream', async () => {
     const downstream = new Response();

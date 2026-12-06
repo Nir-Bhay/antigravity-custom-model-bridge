@@ -8,6 +8,7 @@ exports.NATIVE_DEFAULT_CHECKPOINT_THRESHOLD = exports.COMPACTION_TOKEN_RESERVE =
 exports.nativeCheckpointConfig = nativeCheckpointConfig;
 exports.nativeModelExperiments = nativeModelExperiments;
 exports.nativeCatalogCapabilities = nativeCatalogCapabilities;
+exports.inferKnownModelMetadata = inferKnownModelMetadata;
 exports.detectModelCapabilities = detectModelCapabilities;
 exports.detectModelCapabilitiesByName = detectModelCapabilitiesByName;
 /** Extra room for the native checkpoint prompt and a final tool result. */
@@ -71,15 +72,51 @@ function nativeCatalogCapabilities(model) {
     };
 }
 // ─── Detection ────────────────────────────────────────────────────────────
-const THINKING_PATTERN = /thinking|reasoning|reasoner|o1|o3|r1|opus-4|sonnet-4|claude-4|3-7|4-7|3\.7|4\.7/i;
+const THINKING_PATTERN = /thinking|reasoning|reasoner|o1|o3|r1|opus-4|sonnet-4|claude-4|opus-5|sonnet-5|claude-5|fable-5|3-7|4-7|3\.7|4\.7|gemini-3|gemini-4|tinsel-alpha|flint-v1|coding-router|deepseek-v4|glm-5/i;
 const DEEPSEEK_PATTERN = /deepseek/i;
 const CLAUDE_PATTERN = /claude|opus|sonnet/i;
-const CLAUDE_THINKING_PATTERN = /opus-4|sonnet-4|claude-4|claude-3-5|claude-3-7/i;
-const THINKING_MODEL_PATTERN = /opus-4|sonnet-4|claude-4/i;
+const CLAUDE_THINKING_PATTERN = /opus-4|sonnet-4|claude-4|opus-5|sonnet-5|claude-5|fable-5|claude-3-5|claude-3-7/i;
+const THINKING_MODEL_PATTERN = /opus-4|sonnet-4|claude-4|opus-5|sonnet-5|claude-5|fable-5/i;
 const IMAGE_SUPPORT_PATTERN = /gpt-4o|gpt-4-turbo|claude|gemini|vision|llava|qwenvl|pixtral|yi-vision|cogvlm|kimi|moonshot/i;
 // Positive family matches avoid excluding vision models just because their name
 // also contains a provider's text-only model family (for example DeepSeek-VL2).
 const DEEPSEEK_IMAGE_PATTERN = /(?:^|[\s/])(?:deepseek[-_ ]?vl2?|janus(?:[-_ ]?pro)?|deepseek-flash|deepseek-v4\.1-flash)(?=$|[-_:/\s])/i;
+/**
+ * Infers known context/output limits and capabilities for recognized 2026 model families
+ * when upstream `/models` endpoints omit metadata. Returns empty metadata for unknown IDs.
+ */
+function inferKnownModelMetadata(id, displayName = '') {
+    const combined = `${id || ''} ${displayName || ''}`.toLowerCase();
+    if (/nvfp4/i.test(combined)) {
+        return { contextWindow: 131072, maxOutputTokens: 16384, supportsThinking: true };
+    }
+    if (/tinsel-alpha|(?:^|\/)stealth\//i.test(combined) && !/glyph-cluster/i.test(combined)) {
+        // Encrypted-reasoning stealth models consume output tokens for hidden thinking before visible text.
+        return { contextWindow: 256000, maxOutputTokens: 32768, supportsThinking: true };
+    }
+    if (/glyph-cluster|beam-contributor/i.test(combined)) {
+        return { contextWindow: 256000, maxOutputTokens: 16384 };
+    }
+    if (/flint-v1/i.test(combined)) {
+        return { contextWindow: 256000, maxOutputTokens: 16384, supportsThinking: true };
+    }
+    if (/coding-router/i.test(combined)) {
+        return { contextWindow: 200000, maxOutputTokens: 32768, supportsThinking: true };
+    }
+    if (/minimax-m3/i.test(combined)) {
+        return { contextWindow: 131072, maxOutputTokens: 16384 };
+    }
+    if (/deepseek-v4\.1|glm-5\.3|tencent\/hy4|hy4-flash/i.test(combined)) {
+        return { contextWindow: 1048576, maxOutputTokens: 32768, supportsThinking: true };
+    }
+    if (/opus-5|sonnet-5|claude-5|fable-5|opus-4|sonnet-4|claude-4/i.test(combined)) {
+        return { contextWindow: 200000, maxOutputTokens: 32768, supportsThinking: true, supportsVision: true };
+    }
+    if (/gemini-4|gemini-3/i.test(combined)) {
+        return { contextWindow: 1048576, maxOutputTokens: 32768, supportsThinking: true, supportsVision: true };
+    }
+    return {};
+}
 /**
  * Detects model capabilities from a custom model config object.
  */
@@ -87,19 +124,21 @@ function detectModelCapabilities(m, includeDisplayName = true) {
     const nameLower = (m.name || '').toLowerCase();
     const extLower = (m.externalModelName || '').toLowerCase();
     const displayLower = includeDisplayName ? (m.displayName || '').toLowerCase() : '';
+    const known = inferKnownModelMetadata(extLower || nameLower, displayLower);
     const isThinking = m.supportsThinking ??
-        (m.provider === 'anthropic' ||
-            m.provider === 'openai' ||
-            m.provider === 'openrouter' ||
-            THINKING_PATTERN.test(nameLower) ||
-            THINKING_PATTERN.test(extLower) ||
-            (includeDisplayName && THINKING_PATTERN.test(displayLower)));
+        (known.supportsThinking ??
+            (m.provider === 'anthropic' ||
+                m.provider === 'openai' ||
+                m.provider === 'openrouter' ||
+                THINKING_PATTERN.test(nameLower) ||
+                THINKING_PATTERN.test(extLower) ||
+                (includeDisplayName && THINKING_PATTERN.test(displayLower))));
     const isDeepSeek = DEEPSEEK_PATTERN.test(nameLower) ||
         DEEPSEEK_PATTERN.test(extLower) ||
         (includeDisplayName && DEEPSEEK_PATTERN.test(displayLower));
     const isClaude = m.provider === 'anthropic' || CLAUDE_PATTERN.test(nameLower) || CLAUDE_PATTERN.test(extLower);
-    const maxTokens = m.contextWindow ?? (isClaude ? 200000 : 1048576);
-    const maxOutputTokens = m.maxOutputTokens ?? (isDeepSeek ? 32768 : isThinking ? 32768 : 16384);
+    const maxTokens = m.contextWindow ?? known.contextWindow ?? (isClaude ? 200000 : 1048576);
+    const maxOutputTokens = m.maxOutputTokens ?? known.maxOutputTokens ?? (isDeepSeek ? 32768 : isThinking ? 32768 : 16384);
     // Explicit configuration (including imported provider metadata) wins over
     // provider/name fallbacks, in both directions. Unknown models remain text-only.
     const allNames = nameLower + ' ' + extLower + ' ' + displayLower;

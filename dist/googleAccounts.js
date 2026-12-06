@@ -782,7 +782,9 @@ function getGooglePoolStatus() {
                     !state.authState &&
                     modelCooldowns.some((cooldown) => cooldown.reason === 'rate-limited' || cooldown.reason === 'quota-exhausted')
                     ? 429
-                    : state.lastStatus)
+                    : state.lastStatus, 'generation', 
+                // Surface the real reset window instead of a bare "respect the delay".
+                Math.max(0, ...modelCooldowns.map((cooldown) => Math.max(0, cooldown.cooldownUntil - now))))
                 : undefined,
             quotaAgeMs: state.quota ? Math.max(0, now - state.quota.checkedAt) : undefined,
             quotaFresh: quotaIsFresh(state.quota, now),

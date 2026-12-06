@@ -2,7 +2,13 @@ import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import * as http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import type { CustomModel } from '../proxy';
-import { buildFallbackChain, getProxyMetrics, runCustomModelRequest, stopCustomRequests } from '../proxy/customRequest';
+import {
+  buildFallbackChain,
+  extendForContinuation,
+  getProxyMetrics,
+  runCustomModelRequest,
+  stopCustomRequests,
+} from '../proxy/customRequest';
 import { stopCleanupInterval } from '../proxy/shared';
 import { CircuitBreaker } from '../proxy/circuitBreaker';
 import { applyRequestOptions, parseRetryAfter, trimContext } from '../proxy/requestOptions';
@@ -1105,6 +1111,67 @@ describe('real upstream HTTP routing', () => {
     expect(attempts).toBe(1);
   });
 
+  it('resumes a turn the provider cut at the output limit instead of ending it as complete', async () => {
+    const wires: any[] = [];
+    const upstream = await serve(async (req, res) => {
+      wires.push(await body(req));
+      res.setHeader('Content-Type', 'text/event-stream');
+      if (wires.length === 1) {
+        // A thinking-heavy turn that spends the whole budget before it can act.
+        sse(res, { choices: [{ delta: { reasoning_content: 'thinking hard' } }] });
+        sse(res, { choices: [{ delta: { content: 'half an answer' } }] });
+        sse(res, { choices: [{ delta: {}, finish_reason: 'length' }] });
+        res.end();
+        return;
+      }
+      sse(res, {
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                { index: 0, id: 'resumed', function: { name: 'lookup', arguments: '{"q":"x"}' } },
+              ],
+            },
+          },
+        ],
+      });
+      sse(res, { choices: [{ delta: {}, finish_reason: 'tool_calls' }] });
+      res.end();
+    });
+    const url = await proxy([model(upstream, { maxRetries: 0 })], true);
+    const text = await (await fetch(url)).text();
+    // The cut turn's visible text is forwarded, then the resumed turn supplies the call.
+    expect(text).toContain('half an answer');
+    expect(text).toContain('lookup');
+    expect(text).not.toContain('MAX_TOKENS');
+    // Exactly one terminal marker, so the client sees one finished turn.
+    expect(text.match(/"finishReason":"STOP"/g)).toHaveLength(1);
+    expect(wires).toHaveLength(2);
+    // The resume replays the partial answer plus a continue instruction, and does not
+    // consume a retry.
+    const resumed = JSON.stringify(wires[1]);
+    expect(resumed).toContain('half an answer');
+    expect(resumed).toContain('Continue from exactly where you stopped');
+    expect(getProxyMetrics().continuations).toBeGreaterThan(0);
+  });
+
+  it('reports the cut honestly when the resume budget is exhausted', async () => {
+    let attempts = 0;
+    const upstream = await serve((_req, res) => {
+      attempts++;
+      res.setHeader('Content-Type', 'text/event-stream');
+      sse(res, { choices: [{ delta: { content: `part ${attempts}` } }] });
+      sse(res, { choices: [{ delta: {}, finish_reason: 'length' }] });
+      res.end();
+    });
+    const url = await proxy([model(upstream, { maxRetries: 0 })], true);
+    const text = await (await fetch(url)).text();
+    // One initial attempt plus the capped number of resumes, never an endless loop.
+    expect(attempts).toBe(4);
+    expect(text).toContain('MAX_TOKENS');
+    expect(text).not.toContain('event: error');
+  });
+
   it('routes native Google JSON to the gateway alias and strips Cloud Code fields', async () => {
     let captured: any;
     const upstream = await serve(async (req, res) => {
@@ -1628,17 +1695,32 @@ describe('provider and configuration contracts', () => {
     );
   });
 
-  it('maps reasoning and thinking controls into the selected protocol and protects conversation fields', () => {
+  it('treats the configured output limit as a cap and protects conversation fields', () => {
     const base = model('http://localhost', { maxOutputTokens: 8192, reasoningEffort: 'high', thinkingBudget: 2048 });
+    // A caller that asks for less than the cap keeps its own budget. Overwriting it with
+    // the cap made a thinking-heavy turn spend the whole allowance and get cut.
     expect(applyRequestOptions({ max_completion_tokens: 4000 }, base, 'openai', true)).toMatchObject({
-      max_completion_tokens: 8192,
+      max_completion_tokens: 4000,
       reasoning_effort: 'high',
       stream: true,
     });
+    // A caller that asks for more than the cap is clamped down to it.
+    expect(applyRequestOptions({ max_completion_tokens: 64000 }, base, 'openai', true)).toMatchObject({
+      max_completion_tokens: 8192,
+    });
+    // No caller value at all falls back to the cap, on the field the caller used.
+    expect(applyRequestOptions({}, base, 'openai', true)).toMatchObject({ max_tokens: 8192 });
     expect(applyRequestOptions({ max_tokens: 4000, temperature: 0.5 }, base, 'anthropic', false)).toEqual({
-      max_tokens: 8192,
+      max_tokens: 4000,
       stream: false,
       thinking: { type: 'enabled', budget_tokens: 2048 },
+    });
+    expect(applyRequestOptions({}, base, 'anthropic', false)).toMatchObject({ max_tokens: 8192 });
+    expect(applyRequestOptions({ generationConfig: { maxOutputTokens: 1000 } }, base, 'google', false)).toMatchObject({
+      generationConfig: { maxOutputTokens: 1000 },
+    });
+    expect(applyRequestOptions({ generationConfig: { maxOutputTokens: 999_999 } }, base, 'google', false)).toMatchObject({
+      generationConfig: { maxOutputTokens: 8192 },
     });
     expect(() => applyRequestOptions({}, { ...base, extraBody: { messages: [] } }, 'openai', false)).toThrow(
       /cannot override/,
@@ -1648,6 +1730,10 @@ describe('provider and configuration contracts', () => {
     expect(validateCustomModel({ ...base, supportsThinking: false }).valid).toBe(true);
     expect(validateCustomModel({ ...base, supportsThinking: true }).valid).toBe(true);
     expect(validateCustomModel({ ...base, supportsThinking: 'false' }).valid).toBe(false);
+    // The subagent redirect is opt-in and strictly boolean, so a string cannot enable it.
+    expect(validateCustomModel({ ...base, redirectNativeSubagents: true }).valid).toBe(true);
+    expect(validateCustomModel({ ...base, redirectNativeSubagents: false }).valid).toBe(true);
+    expect(validateCustomModel({ ...base, redirectNativeSubagents: 'true' }).valid).toBe(false);
   });
 
   it('trims complete turns including tool call/result pairs and preserves system and tool schemas', () => {
@@ -1668,6 +1754,44 @@ describe('provider and configuration contracts', () => {
     expect(result.tools).toEqual(request.tools);
     expect(request.contents).toHaveLength(5);
     expect(() => trimContext(request, 10, 5)).toThrow(/latest turn/);
+  });
+
+  it('extends a cut turn with its own partial output and a continue instruction', () => {
+    const body = { contents: [{ role: 'user', parts: [{ text: 'build it' }] }] };
+    const result = extendForContinuation(body, [{ text: 'half an answer' }]);
+    expect(result.contents).toHaveLength(3);
+    expect(result.contents![1]).toEqual({ role: 'model', parts: [{ text: 'half an answer' }] });
+    expect(result.contents![2].role).toBe('user');
+    expect(result.contents![2].parts![0].text).toMatch(/Continue from exactly where you stopped/);
+    // The caller's body must survive untouched, so a retry still sees the original turn.
+    expect(body.contents).toHaveLength(1);
+    expect(result.contents![0]).toBe(body.contents[0]);
+  });
+
+  it('keeps user/model alternation when a cut produced no replayable parts', () => {
+    const body = {
+      contents: [
+        { role: 'user', parts: [{ text: 'first' }] },
+        { role: 'model', parts: [{ text: 'reply' }] },
+        { role: 'user', parts: [{ text: 'build it' }] },
+      ],
+    };
+    const result = extendForContinuation(body, []);
+    // Two user turns in a row are rejected by some providers, so the last one grows instead.
+    expect(result.contents).toHaveLength(3);
+    expect(result.contents![2].role).toBe('user');
+    expect(result.contents![2].parts).toHaveLength(2);
+    expect(result.contents![2].parts![1].text).toMatch(/Continue from exactly where you stopped/);
+    expect(body.contents[2].parts).toHaveLength(1);
+  });
+
+  it('starts a turn when a cut happened with no history at all', () => {
+    const result = extendForContinuation({}, [{ text: 'partial' }]);
+    expect(result.contents).toEqual([
+      { role: 'model', parts: [{ text: 'partial' }] },
+      { role: 'user', parts: [{ text: expect.stringMatching(/Continue from exactly where you stopped/) }] },
+    ]);
+    expect(extendForContinuation({}, []).contents).toHaveLength(1);
   });
 
   it('allows only one circuit probe after cooldown and honors numeric or HTTP-date Retry-After', () => {

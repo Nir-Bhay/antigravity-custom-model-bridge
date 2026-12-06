@@ -86,6 +86,7 @@ async function fixture(models: CustomModel[]) {
     './modelStore': modelStore,
     './schemaValidator': schemaValidator,
     './cryptoStore': { decryptModels: (value: unknown) => value, removePlaintextBackup: () => false },
+    './diagnostics': { getDiagnostics: () => ({ success: true, requests: [] }) },
     './proxy/loopbackSecurity': loopbackSecurity,
     './proxy/listen': {
       getRequiredProxyPort: () => undefined,

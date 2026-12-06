@@ -34,6 +34,7 @@ const dependencies: Record<string, unknown> = {
   './proxy/subagentRouting': { subagentRouting: { clear: vi.fn() } },
   './modelStore': {},
   './cryptoStore': {},
+  './diagnostics': { getDiagnostics: () => ({ success: true, requests: [] }) },
   './proxy/loopbackSecurity': loopbackSecurity,
   './proxy/listen': listener,
 };

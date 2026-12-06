@@ -19,6 +19,13 @@ export interface CustomModel {
     maxRetries?: number;
     enabled?: boolean;
     nativeRoles?: import('./proxy/modelCatalog').NativeModelRole[];
+    /**
+     * Opt-in: run a subagent that asks for a built-in Google tier (flash_lite, flash, pro)
+     * on this model instead. A built-in tier leaves the proxy and spends Google quota,
+     * which fails outright on an install with none left. Off by default so an explicit
+     * tier choice is never silently overridden.
+     */
+    redirectNativeSubagents?: boolean;
     apiFormat?: import('./providers').ApiFormat;
     fallbackModels?: string[];
     reasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';

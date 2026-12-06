@@ -47,6 +47,7 @@ const googleOAuth_1 = require("./googleOAuth");
 const googleOnboarding_1 = require("./googleOnboarding");
 const generationProbe_1 = require("./generationProbe");
 const schemaValidator_1 = require("./schemaValidator");
+const modelUtils_1 = require("./proxy/modelUtils");
 const googleAccounts_1 = require("./googleAccounts");
 function checkedUrl(value) {
     const url = new URL(value);
@@ -214,13 +215,20 @@ function parseModels(data, provider) {
             : Array.isArray(item.supported_parameters)
                 ? item.supported_parameters.some((value) => value === 'reasoning' || value === 'reasoning_effort')
                 : undefined;
+        const id = String(nativeWorkers ? item.name || '' : item.id || item.model || item.name || '').replace(/^models\//, '');
+        const displayName = String(item.displayName || item.display_name || item.title || item.name || item.id || item.model || '');
+        const inferred = (0, modelUtils_1.inferKnownModelMetadata)(id, displayName);
+        const resolvedContextWindow = contextWindow ?? inferred.contextWindow;
+        const resolvedMaxOutputTokens = maxOutputTokens ?? inferred.maxOutputTokens;
+        const resolvedSupportsVision = supportsVision ?? inferred.supportsVision;
+        const resolvedSupportsThinking = supportsThinking ?? inferred.supportsThinking;
         return {
-            id: String(nativeWorkers ? item.name || '' : item.id || item.model || item.name || '').replace(/^models\//, ''),
-            displayName: String(item.displayName || item.display_name || item.title || item.name || item.id || item.model || ''),
-            ...(contextWindow ? { contextWindow } : {}),
-            ...(maxOutputTokens ? { maxOutputTokens } : {}),
-            ...(supportsVision !== undefined ? { supportsVision } : {}),
-            ...(supportsThinking !== undefined ? { supportsThinking } : {}),
+            id,
+            displayName,
+            ...(resolvedContextWindow ? { contextWindow: resolvedContextWindow } : {}),
+            ...(resolvedMaxOutputTokens ? { maxOutputTokens: resolvedMaxOutputTokens } : {}),
+            ...(resolvedSupportsVision !== undefined ? { supportsVision: resolvedSupportsVision } : {}),
+            ...(resolvedSupportsThinking !== undefined ? { supportsThinking: resolvedSupportsThinking } : {}),
         };
     })
         .filter((item) => {

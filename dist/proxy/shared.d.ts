@@ -10,6 +10,8 @@ export interface StreamContext {
         name: string;
         arguments: string;
     }>;
+    /** Provider reported an output-limit cut before its terminal event. */
+    cutAtLimit?: boolean;
 }
 export interface StateTimestamps {
     streamCtx: Map<string, number>;

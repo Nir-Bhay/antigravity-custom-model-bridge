@@ -32,15 +32,20 @@ var __importStar = (this && this.__importStar) || (function () {
         return result;
     };
 })();
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.getProxyMetrics = getProxyMetrics;
 exports.stopCustomRequests = stopCustomRequests;
+exports.extendForContinuation = extendForContinuation;
 exports.buildFallbackChain = buildFallbackChain;
 exports.runCustomModelRequest = runCustomModelRequest;
 const http = __importStar(require("http"));
 const https = __importStar(require("https"));
 const crypto_1 = require("crypto");
 const string_decoder_1 = require("string_decoder");
+const electron_log_1 = __importDefault(require("electron-log"));
 const providers_1 = require("../providers");
 const googleAccounts_1 = require("../googleAccounts");
 const googlePoolPolicy_1 = require("../googlePoolPolicy");
@@ -71,7 +76,11 @@ const counts = {
     fallbacks: 0,
     circuitSkips: 0,
     accountSwitches: 0,
+    continuations: 0,
 };
+/** A truncated turn is resumed at most this many times before reporting the cut honestly. */
+const MAX_CONTINUATIONS = 3;
+const CONTINUATION_PROMPT = 'Your previous message was cut off by the output limit before you could act. Continue from exactly where you stopped. Do not repeat finished work. If the next step is a tool call, make it now.';
 function getProxyMetrics() {
     return { ...counts, circuits: circuits.snapshot() };
 }
@@ -106,6 +115,31 @@ function clearRequestState(key) {
 }
 function envelope(value, cloud) {
     return cloud ? { response: value, traceId: '', metadata: {} } : value;
+}
+/**
+ * Append a finished-but-truncated assistant turn plus a continuation instruction, so a
+ * turn cut by the provider's output limit resumes instead of ending as if complete.
+ * Nothing is added to the model's own history that it did not actually produce.
+ */
+function extendForContinuation(body, assistantParts) {
+    const contents = [...(body.contents || [])];
+    if (assistantParts.length) {
+        contents.push({ role: 'model', parts: [...assistantParts] });
+        contents.push({ role: 'user', parts: [{ text: CONTINUATION_PROMPT }] });
+    }
+    else if (contents.length > 0) {
+        // A cut with nothing to replay would leave two user turns in a row, which some
+        // providers reject. Keep alternation valid by extending the last user turn.
+        const last = contents[contents.length - 1];
+        contents[contents.length - 1] = {
+            ...last,
+            parts: [...(last.parts || []), { text: CONTINUATION_PROMPT }],
+        };
+    }
+    else {
+        contents.push({ role: 'user', parts: [{ text: CONTINUATION_PROMPT }] });
+    }
+    return { ...body, contents };
 }
 function validateToolArguments(value) {
     let parsed = value;
@@ -229,7 +263,12 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
     const resolveSubagent = (selector) => (0, subagentModels_1.resolveConfiguredSubagentModel)(allModels, selector)?.name;
     let prepared;
     try {
-        prepared = subagentRouting_1.subagentRouting.prepareRequest(originalBody, resolveSubagent, primary.name);
+        prepared = subagentRouting_1.subagentRouting.prepareRequest(originalBody, resolveSubagent, primary.name, {
+            // A built-in Google tier subagent leaves the proxy and spends Google quota, which is
+            // the known subagent failure. Redirecting is opt-in per model, because an explicit
+            // tier choice must never be silently overridden for everyone.
+            redirectNativeTiers: primary.redirectNativeSubagents === true,
+        });
         originalBody = prepared.body;
         if (prepared.modelName)
             primary = (0, subagentModels_1.resolveConfiguredSubagentModel)(allModels, prepared.modelName);
@@ -259,9 +298,16 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
     res.once('close', onClose);
     let completed = false;
     let upstreamOutput = false;
-    const deadline = Date.now() + (primary.retryBudgetMs ?? Math.max(primary.timeout ?? 120000, 120000));
+    let deadline = Date.now() + (primary.retryBudgetMs ?? Math.max(primary.timeout ?? 120000, 120000));
+    // Set when the upstream answered as SSE, which is the only shape that can be resumed
+    // in place after a truncation.
+    let streamedSse = false;
     let failure = new UpstreamError('No configured model is currently available.', 503);
     let effectiveModel = primary;
+    // Set once any attempt was cut at the output limit. If the resume itself then fails
+    // after output was already sent, the client gets an honest truncation marker instead
+    // of an error event that discards everything already streamed.
+    let cutSeen = false;
     const diagnostic = (0, diagnostics_1.beginDiagnosticRequest)({
         model: primary.name,
         provider: primary.provider,
@@ -307,12 +353,27 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
                 ? (model.googleAccounts || []).filter((account) => account.enabled !== false).length
                 : 0;
             const attemptsAllowed = retries + Math.max(0, accountCount - 1);
-            for (let attempt = 0; attempt <= attemptsAllowed; attempt++) {
+            let attempt = 0;
+            let continuations = 0;
+            // History sent for this turn. A truncation resumes by appending the partial
+            // assistant output plus a continue instruction, without consuming a retry.
+            let bodyForTurn = originalBody;
+            while (true) {
                 const stateKey = (0, crypto_1.randomUUID)();
                 let replayReasoning = '';
                 const replayCalls = [];
                 let replayOverflow = false;
+                // Parts produced by this attempt, kept only to replay on a continuation.
+                const turnParts = [];
+                let turnPartChars = 0;
+                let truncated = false;
+                // The terminal marker of a cut turn is held back until the resume decision is
+                // made. Writing it early tells the client the turn finished, so the agent goes
+                // idle at "Planning next moves" while the resume is still streaming in.
+                let heldTruncation;
                 const observeCandidate = (candidate) => {
+                    if (String(candidate?.finishReason || '') === 'MAX_TOKENS')
+                        truncated = true;
                     const parts = candidate?.content?.parts;
                     for (const part of parts || []) {
                         if (replayOverflow)
@@ -321,6 +382,15 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
                             replayReasoning += part.text;
                         if (part.functionCall)
                             replayCalls.push(part);
+                        // Text and calls are what a resumed turn must know it already produced.
+                        // Thoughts are excluded: they are re-derived and would double the prompt.
+                        if (part.functionCall || (!part.thought && typeof part.text === 'string')) {
+                            if (turnPartChars < 64 * 1024) {
+                                turnParts.push(part);
+                                if (typeof part.text === 'string')
+                                    turnPartChars += part.text.length;
+                            }
+                        }
                         if (replayReasoning.length > 256 * 1024 || replayCalls.length > 128) {
                             replayOverflow = true;
                             replayReasoning = '';
@@ -353,12 +423,22 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
                     let url;
                     let headers;
                     try {
-                        const outputBudget = model.maxOutputTokens ??
-                            Number(originalBody.generationConfig?.maxOutputTokens ||
-                                (model.contextWindow ? Math.min(4000, Math.max(1, Math.floor(model.contextWindow / 4))) : 0));
+                        // Reserve only what this turn can actually emit. The configured value is a
+                        // cap, so a small per-turn request must not reserve the whole cap and trim
+                        // away history the model still needs.
+                        const requestedOutput = Number(originalBody.generationConfig?.maxOutputTokens || 0);
+                        const capOutput = model.maxOutputTokens;
+                        const fallbackOutput = model.contextWindow
+                            ? Math.min(4000, Math.max(1, Math.floor(model.contextWindow / 4)))
+                            : 0;
+                        const outputBudget = Number.isFinite(requestedOutput) && requestedOutput > 0
+                            ? capOutput !== undefined
+                                ? Math.min(requestedOutput, capOutput)
+                                : requestedOutput
+                            : (capOutput ?? fallbackOutput);
                         // The IDE can omit thought parts when replaying completed tool calls.
                         // Recover only this conversation/provider's matching turn before budgeting.
-                        const history = format === 'openai' ? reasoningReplay_1.reasoningReplayCache.restore(originalBody, model) : originalBody;
+                        const history = format === 'openai' ? reasoningReplay_1.reasoningReplayCache.restore(bodyForTurn, model) : bodyForTurn;
                         // Each attempt uses its own model's prompt, so a fallback never inherits the
                         // primary's. Added before trimming so the context budget counts it.
                         const prompted = (0, requestOptions_1.appendModelSystemPrompt)(history, model.systemPrompt);
@@ -447,13 +527,14 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
                         upstream.destroy();
                         throw new UpstreamError(`${cloudCode
                             ? decision && status === 403
-                                ? 'Google Cloud Code reported a rate or quota limit (HTTP 403). Respect the provider retry/reset delay; signing in again does not increase quota.'
-                                : (0, googleAccessErrors_1.describeGoogleAccessError)(status).message
+                                ? `Google Cloud Code reported a rate or quota limit (HTTP 403). Respect the provider retry/reset delay; signing in again does not increase quota.${(0, googleAccessErrors_1.describeGoogleReset)(retryAfter)}`
+                                : (0, googleAccessErrors_1.describeGoogleAccessError)(status, 'generation', retryAfter).message
                             : opencode && [401, 403].includes(status)
                                 ? (0, providers_1.describeOpencodeAccessError)(status, errorBody)
                                 : `Upstream returned HTTP ${status}.`}${hint}`, status, !!decision || status === 408 || status === 429 || status >= 500, retryAfter, status !== 400 && status !== 422, decision);
                     }
                     if (isStream && String(upstream.headers['content-type']).includes('text/event-stream')) {
+                        streamedSse = true;
                         const decoder = new string_decoder_1.StringDecoder('utf8');
                         let buffer = '';
                         let dataLines = [];
@@ -502,8 +583,12 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
                                 chunk.choices?.[0]?.finish_reason ||
                                 chunk.candidates?.[0]?.finishReason)
                                 terminal = true;
-                            if ((chunk.type === 'message_delta' && chunk.delta?.stop_reason === 'tool_use') ||
-                                chunk.choices?.[0]?.finish_reason) {
+                            // A cut turn can end mid-argument. That is a truncation, not a provider
+                            // fault: the translator drops the incomplete call and the turn resumes.
+                            const cutShort = chunk.choices?.[0]?.finish_reason === 'length' || chunk.delta?.stop_reason === 'max_tokens';
+                            if (!cutShort &&
+                                ((chunk.type === 'message_delta' && chunk.delta?.stop_reason === 'tool_use') ||
+                                    chunk.choices?.[0]?.finish_reason)) {
                                 const pending = shared_1.activeStreamContexts.get(stateKey)?.toolCalls || {};
                                 // Validate a copy including this event before the translator appends
                                 // its fragments and consumes the state. Never append to live state twice.
@@ -525,8 +610,15 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
                                     emitted = true;
                                 if (mapped.finishReason && mapped.finishReason !== 'OTHER')
                                     finalReason = true;
-                                // A role-only or empty completion must not commit headers and prevent fallback.
-                                if (emitted)
+                                if (mapped.finishReason === 'MAX_TOKENS') {
+                                    // The turn was cut at the output budget and may be resumed below, in
+                                    // this same response. Forward its visible parts now but hold the
+                                    // terminal marker: closing here is what leaves the agent idle.
+                                    heldTruncation = true;
+                                    if (mapped.content?.parts?.length)
+                                        writeCandidate({ content: mapped.content, index: 0 });
+                                }
+                                else if (emitted)
                                     writeCandidate(mapped);
                             }
                         };
@@ -555,11 +647,11 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
                             buffer += '\n';
                         drain();
                         event();
-                        if (!emitted)
+                        if (!emitted && !truncated)
                             throw new UpstreamError('Upstream returned an empty stream.');
                         if (!terminal)
                             throw new UpstreamError('Upstream stream ended before completion.', 502, false);
-                        if (!finalReason)
+                        if (!finalReason && !truncated)
                             writeCandidate({ content: { parts: [], role: 'model' }, finishReason: 'STOP', index: 0 });
                     }
                     else {
@@ -628,6 +720,30 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
                             { text: replayReasoning, thought: true },
                             ...replayCalls,
                         ]);
+                    // A turn cut at the output limit that produced no tool call is not finished.
+                    // Resume it in the same response instead of letting the agent go idle.
+                    // Only an SSE turn can be resumed: a single JSON body cannot be extended.
+                    const canResume = streamedSse &&
+                        truncated &&
+                        continuations < MAX_CONTINUATIONS &&
+                        !signal.aborted &&
+                        !res.destroyed &&
+                        !replayCalls.some((part) => part.functionCall);
+                    if (canResume) {
+                        continuations += 1;
+                        counts.continuations += 1;
+                        cutSeen = true;
+                        electron_log_1.default.warn(`[Proxy] Turn cut at the output limit; resuming (${continuations}/${MAX_CONTINUATIONS}) on ${model.name}.`);
+                        accountLease?.release({ status, latencyMs: headerLatencyMs });
+                        bodyForTurn = extendForContinuation(bodyForTurn, turnParts);
+                        // A resume is progress, not a retry: extend the deadline so a long turn is
+                        // not cut by a retry budget that was sized for failures.
+                        deadline = Math.max(deadline, Date.now() + (model.timeout ?? 120000));
+                        continue;
+                    }
+                    // No resume: close the held turn honestly so the client can report the cut.
+                    if (heldTruncation)
+                        writeCandidate({ content: { parts: [], role: 'model' }, finishReason: 'MAX_TOKENS', index: 0 });
                     circuits.succeed(circuitKey);
                     completed = true;
                     accountLease?.release({ status, latencyMs: headerLatencyMs });
@@ -657,6 +773,7 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
                         attempt < accountCount - 1 &&
                         [401, 403, 408, 429, 500, 502, 503, 504].includes(failure.status)) {
                         counts.accountSwitches += 1;
+                        attempt += 1;
                         continue;
                     }
                     if (failure.retryable && attempt < retries && Date.now() < deadline) {
@@ -667,8 +784,13 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
                             clearTimeout(totalTimer);
                         signal.removeEventListener('abort', abort);
                         await delay(Math.min(failure.retryAfter || 500 * 2 ** attempt, Math.max(1, deadline - Date.now())), signal);
+                        attempt += 1;
                     }
                     else {
+                        modelFailed = true;
+                        break;
+                    }
+                    if (attempt > attemptsAllowed) {
                         modelFailed = true;
                         break;
                     }
@@ -690,9 +812,18 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
                 break;
         }
         if (!signal.aborted && !res.writableEnded && !res.destroyed) {
-            if (res.headersSent)
+            if (res.headersSent && cutSeen) {
+                // The stream already carried this turn's output and it was cut at the limit.
+                // Report that plainly; an error event here throws the partial turn away.
+                electron_log_1.default.warn(`[Proxy] Resume after an output-limit cut failed on ${effectiveModel.name}: ${failure.message}`);
+                res.write(`data: ${JSON.stringify(envelope({ candidates: [{ content: { parts: [], role: 'model' }, finishReason: 'MAX_TOKENS', index: 0 }] }, cloudEnvelope))}\n\n`);
+            }
+            else if (res.headersSent) {
+                electron_log_1.default.warn(`[Proxy] Stream failed on ${effectiveModel.name} (${failure.status}): ${failure.message}`);
                 res.write(`event: error\ndata: ${JSON.stringify({ error: { message: failure.message, code: failure.status } })}\n\n`);
+            }
             else {
+                electron_log_1.default.warn(`[Proxy] Request failed on ${effectiveModel.name} (${failure.status}): ${failure.message}`);
                 res.writeHead(failure.status, { 'Content-Type': 'application/json' });
                 res.write(JSON.stringify({ error: { message: failure.message } }));
             }

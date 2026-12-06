@@ -9,6 +9,8 @@ export interface StreamContext {
   accumulatedText: string;
   accumulatedReasoning: string;
   toolCalls: Record<number, { id: string; name: string; arguments: string }>;
+  /** Provider reported an output-limit cut before its terminal event. */
+  cutAtLimit?: boolean;
 }
 
 export interface StateTimestamps {

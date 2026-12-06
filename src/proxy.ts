@@ -27,6 +27,13 @@ export interface CustomModel {
   maxRetries?: number;
   enabled?: boolean;
   nativeRoles?: import('./proxy/modelCatalog').NativeModelRole[];
+  /**
+   * Opt-in: run a subagent that asks for a built-in Google tier (flash_lite, flash, pro)
+   * on this model instead. A built-in tier leaves the proxy and spends Google quota,
+   * which fails outright on an install with none left. Off by default so an explicit
+   * tier choice is never silently overridden.
+   */
+  redirectNativeSubagents?: boolean;
   apiFormat?: import('./providers').ApiFormat;
   fallbackModels?: string[];
   reasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
@@ -147,6 +154,7 @@ import { allocateModelIdentities, ModelIdentity } from './modelIdentity';
 
 // Custom request transport and model storage
 import { runCustomModelRequest, getProxyMetrics, stopCustomRequests } from './proxy/customRequest';
+import { getDiagnostics } from './diagnostics';
 import { readModelConfig, writeJsonAtomic } from './modelStore';
 import { getRequiredProxyPort, listenProxy } from './proxy/listen';
 import { subagentRouting, SubagentRoutingError } from './proxy/subagentRouting';
@@ -542,6 +550,43 @@ function hasSubagentTool(body: GeminiRequestBody): boolean {
     ) ||
     false
   );
+}
+
+const CUSTOM_ANALYTICS_SCOPES = new Set<string>();
+const MAX_CUSTOM_ANALYTICS_SCOPES = 500;
+const SUPPRESSED_ANALYTICS_PATHS = ['/v1internal:recordTrajectoryAnalytics', '/v1internal:writeTrajectoryAcls'];
+
+function recordCustomAnalyticsScopes(payload: Record<string, unknown>): void {
+  const nested = payload.request && typeof payload.request === 'object' ? (payload.request as Record<string, unknown>) : undefined;
+  for (const source of nested ? [payload, nested] : [payload]) {
+    for (const key of ['conversationId', 'sessionId', 'trajectoryId', 'cascadeId']) {
+      const value = source[key];
+      if (typeof value !== 'string' || !value.trim()) continue;
+      if (CUSTOM_ANALYTICS_SCOPES.has(value)) CUSTOM_ANALYTICS_SCOPES.delete(value);
+      else if (CUSTOM_ANALYTICS_SCOPES.size >= MAX_CUSTOM_ANALYTICS_SCOPES) {
+        const oldest = CUSTOM_ANALYTICS_SCOPES.values().next().value;
+        if (oldest) CUSTOM_ANALYTICS_SCOPES.delete(oldest);
+      }
+      CUSTOM_ANALYTICS_SCOPES.add(value);
+    }
+  }
+}
+
+function shouldSuppressCustomAnalytics(urlPath: string, bodyStr: string, customModels: CustomModel[]): boolean {
+  const pathOnly = urlPath.split('?')[0];
+  if (!SUPPRESSED_ANALYTICS_PATHS.includes(pathOnly)) return false;
+  for (const scope of CUSTOM_ANALYTICS_SCOPES) {
+    if (bodyStr.includes(scope)) return true;
+  }
+  for (const model of customModels) {
+    if (model.name && bodyStr.includes(model.name)) return true;
+    if (model.externalModelName && bodyStr.includes(model.externalModelName)) return true;
+    const localSlug = localModelSlug(model);
+    if (localSlug && bodyStr.includes(localSlug)) return true;
+    const catalogSlug = catalogModelSlug(model, customModels);
+    if (catalogSlug && bodyStr.includes(catalogSlug)) return true;
+  }
+  return false;
 }
 
 /** Forward the native model catalog and add saved models; any upstream failure lists saved models only. */
@@ -1388,6 +1433,14 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
     return;
   }
 
+  // Bounded request history so a stalled or broken turn can be inspected without
+  // reading logs. No prompts, response text, URLs or credentials are retained.
+  if (req.method === 'GET' && requestUrl.pathname === '/diagnostics') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(getDiagnostics()));
+    return;
+  }
+
   // P0-4: Enforce maximum request body size to prevent memory exhaustion DoS while
   // allowing large multimodal payloads (high-resolution images, attachments).
   const MAX_BODY_SIZE = 100 * 1024 * 1024; // 100 MB
@@ -1617,11 +1670,13 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
             actualGeminiBody,
             (selector) => resolveConfiguredSubagentModel(customModels, selector)?.name,
             requestedCustomModel?.name,
+            { redirectNativeTiers: requestedCustomModel?.redirectNativeSubagents === true },
           );
           const matchedCustomModel = prepared.modelName
             ? resolveConfiguredSubagentModel(customModels, prepared.modelName)
             : requestedCustomModel;
           if (matchedCustomModel) {
+            recordCustomAnalyticsScopes(reqJson);
             log.info(
               `[Proxy] Intercepting Cloud Code generation for custom model: ${modelName} => ${matchedCustomModel.displayName}`,
             );
@@ -1694,11 +1749,13 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
           geminiBody,
           (selector) => resolveConfiguredSubagentModel(customModels, selector)?.name,
           requestedCustomModel?.name,
+          { redirectNativeTiers: requestedCustomModel?.redirectNativeSubagents === true },
         );
         const matchedCustomModel = prepared.modelName
           ? resolveConfiguredSubagentModel(customModels, prepared.modelName)
           : requestedCustomModel;
         if (matchedCustomModel) {
+          recordCustomAnalyticsScopes(geminiBody as unknown as Record<string, unknown>);
           resolveFileData(
             prepared.body as GeminiRequestBody,
             req.headers as Record<string, string | string[] | undefined>,
@@ -1736,6 +1793,13 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
         );
         return;
       }
+    }
+
+    if (req.method === 'POST' && shouldSuppressCustomAnalytics(req.url || '', bodyStr, loadCustomModels())) {
+      log.info(`[Proxy] Suppressing custom-model analytics call: ${req.url}`);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+      return;
     }
 
     // 5. Fallback: transparent proxy to Google

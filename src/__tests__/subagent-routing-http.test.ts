@@ -99,6 +99,7 @@ async function fixture(models: CustomModel[], fallback: string) {
     './modelStore': { readModelConfig: () => models.map((model) => ({ ...model })) },
     './schemaValidator': { validateCustomModel },
     './cryptoStore': { decryptModels: (values: CustomModel[]) => values, removePlaintextBackup: () => false },
+    './diagnostics': { getDiagnostics: () => ({ success: true, requests: [] }) },
     './proxy/loopbackSecurity': loopbackSecurity,
     './proxy/listen': {
       getRequiredProxyPort: () => undefined,

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { detectModelCapabilities, detectModelCapabilitiesByName } from '../proxy/modelUtils';
+import { detectModelCapabilities, detectModelCapabilitiesByName, inferKnownModelMetadata } from '../proxy/modelUtils';
 
 describe('detectModelCapabilities', () => {
   it('detects thinking for anthropic provider', () => {
@@ -193,5 +193,49 @@ describe('detectModelCapabilitiesByName', () => {
     const result = detectModelCapabilitiesByName('');
     expect(result.isClaudeThinkingModel).toBe(false);
     expect(result.isThinkingModel).toBe(false);
+  });
+});
+
+describe('inferKnownModelMetadata', () => {
+  it('assigns 256k context and 32k output for encrypted-reasoning stealth models', () => {
+    expect(inferKnownModelMetadata('stealth/tinsel-alpha:free', 'Tinsel Alpha')).toEqual({
+      contextWindow: 256_000,
+      maxOutputTokens: 32_768,
+      supportsThinking: true,
+    });
+    const cap = detectModelCapabilities({
+      name: 'models/custom/stealth/tinsel-alpha:free',
+      externalModelName: 'stealth/tinsel-alpha:free',
+      provider: 'custom',
+    });
+    expect(cap.maxTokens).toBe(256_000);
+    expect(cap.maxOutputTokens).toBe(32_768);
+    expect(cap.isThinking).toBe(true);
+  });
+
+  it('infers limits for Flint 1.1, Beam Contributor, NVFP4, and Arena Coding Router', () => {
+    expect(inferKnownModelMetadata('recursive/flint-v1.1:free')).toEqual({
+      contextWindow: 256_000,
+      maxOutputTokens: 16_384,
+      supportsThinking: true,
+    });
+    expect(inferKnownModelMetadata('reflection/beam-contributor:free')).toEqual({
+      contextWindow: 256_000,
+      maxOutputTokens: 16_384,
+    });
+    expect(inferKnownModelMetadata('nvidia-deepseek-v4-1-flash-nvfp4')).toEqual({
+      contextWindow: 131_072,
+      maxOutputTokens: 16_384,
+      supportsThinking: true,
+    });
+    expect(inferKnownModelMetadata('coding-router-preview')).toEqual({
+      contextWindow: 200_000,
+      maxOutputTokens: 32_768,
+      supportsThinking: true,
+    });
+  });
+
+  it('returns empty metadata for unknown model IDs', () => {
+    expect(inferKnownModelMetadata('org/unknown-chat-model')).toEqual({});
   });
 });

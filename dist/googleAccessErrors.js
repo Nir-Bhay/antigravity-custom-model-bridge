@@ -1,7 +1,26 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.describeGoogleReset = describeGoogleReset;
 exports.describeGoogleAccessError = describeGoogleAccessError;
-function describeGoogleAccessError(status, operation = 'generation') {
+/**
+ * Render a provider reset hint as a short human sentence. A weekly quota window is
+ * useless as a millisecond count, so anything above an hour is shown as a wall-clock
+ * time instead. Bounded and credential-free: only a number reaches this function.
+ */
+function describeGoogleReset(retryAfterMs, now = Date.now()) {
+    if (retryAfterMs === undefined || !Number.isFinite(retryAfterMs) || retryAfterMs <= 0)
+        return '';
+    if (retryAfterMs < 60000)
+        return ` Quota returns in about ${Math.ceil(retryAfterMs / 1000)}s.`;
+    if (retryAfterMs < 3600000)
+        return ` Quota returns in about ${Math.ceil(retryAfterMs / 60000)} min.`;
+    const hours = Math.ceil(retryAfterMs / 3600000);
+    if (hours < 36)
+        return ` Quota returns in about ${hours}h.`;
+    const at = new Date(now + retryAfterMs);
+    return ` Quota returns around ${at.toISOString().slice(0, 16).replace('T', ' ')} UTC.`;
+}
+function describeGoogleAccessError(status, operation = 'generation', retryAfterMs) {
     const service = operation === 'oauth' ? 'Google OAuth' : 'Google Cloud Code';
     const code = Number.isInteger(status) && status >= 100 && status <= 599 ? status : 502;
     if (code === 401)
@@ -19,7 +38,7 @@ function describeGoogleAccessError(status, operation = 'generation') {
     if (code === 429)
         return {
             category: 'rate-limited',
-            message: `${service} reported a rate or quota limit (HTTP 429). Respect the provider retry/reset delay; signing in again does not increase quota.`,
+            message: `${service} reported a rate or quota limit (HTTP 429). Respect the provider retry/reset delay; signing in again does not increase quota.${describeGoogleReset(retryAfterMs)}`,
         };
     if (code === 408 || code >= 500)
         return {

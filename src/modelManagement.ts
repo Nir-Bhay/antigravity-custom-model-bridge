@@ -17,6 +17,7 @@ import { prepareGoogleAccount } from './googleOnboarding';
 import { runGenerationProbe } from './generationProbe';
 import { validateCustomModel } from './schemaValidator';
 import type { CustomModel } from './proxy';
+import { inferKnownModelMetadata } from './proxy/modelUtils';
 import {
   GoogleAccount,
   GooglePoolOptions,
@@ -254,15 +255,22 @@ function parseModels(data: unknown, provider?: string): DiscoveredModel[] {
           : Array.isArray(item.supported_parameters)
             ? item.supported_parameters.some((value: unknown) => value === 'reasoning' || value === 'reasoning_effort')
             : undefined;
+      const id = String(nativeWorkers ? item.name || '' : item.id || item.model || item.name || '').replace(/^models\//, '');
+      const displayName = String(
+        item.displayName || item.display_name || item.title || item.name || item.id || item.model || '',
+      );
+      const inferred = inferKnownModelMetadata(id, displayName);
+      const resolvedContextWindow = contextWindow ?? inferred.contextWindow;
+      const resolvedMaxOutputTokens = maxOutputTokens ?? inferred.maxOutputTokens;
+      const resolvedSupportsVision = supportsVision ?? inferred.supportsVision;
+      const resolvedSupportsThinking = supportsThinking ?? inferred.supportsThinking;
       return {
-        id: String(nativeWorkers ? item.name || '' : item.id || item.model || item.name || '').replace(/^models\//, ''),
-        displayName: String(
-          item.displayName || item.display_name || item.title || item.name || item.id || item.model || '',
-        ),
-        ...(contextWindow ? { contextWindow } : {}),
-        ...(maxOutputTokens ? { maxOutputTokens } : {}),
-        ...(supportsVision !== undefined ? { supportsVision } : {}),
-        ...(supportsThinking !== undefined ? { supportsThinking } : {}),
+        id,
+        displayName,
+        ...(resolvedContextWindow ? { contextWindow: resolvedContextWindow } : {}),
+        ...(resolvedMaxOutputTokens ? { maxOutputTokens: resolvedMaxOutputTokens } : {}),
+        ...(resolvedSupportsVision !== undefined ? { supportsVision: resolvedSupportsVision } : {}),
+        ...(resolvedSupportsThinking !== undefined ? { supportsThinking: resolvedSupportsThinking } : {}),
       };
     })
     .filter((item) => {

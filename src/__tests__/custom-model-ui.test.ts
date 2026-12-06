@@ -481,6 +481,23 @@ describe('custom model settings in the preserved vendor preload', () => {
     expect(f.getModels()[0].nativeRoles).toBeUndefined();
   });
 
+  it('defaults the subagent tier redirect to off and round-trips it', async () => {
+    const f = await fixture(undefined, [model]);
+    await f.click('Edit', f.document.getElementById('agy-custom-models-content')!);
+    // Off by default: an explicit tier must stay the caller's choice until asked otherwise.
+    expect(f.input('agy-subagent-redirect').value).toBe('false');
+
+    f.input('agy-subagent-redirect', 'true');
+    await f.click('Save model');
+    expect(f.getModels()[0].redirectNativeSubagents).toBe(true);
+
+    await f.click('Edit', f.document.getElementById('agy-custom-models-content')!);
+    expect(f.input('agy-subagent-redirect').value).toBe('true');
+    f.input('agy-subagent-redirect', 'false');
+    await f.click('Save model');
+    expect(f.getModels()[0].redirectNativeSubagents).toBe(false);
+  });
+
   it('round-trips the optional native compaction threshold without changing model limits or effort', async () => {
     const f = await fixture(undefined, [{
       ...model, contextWindow: 85000, maxOutputTokens: 8192,
@@ -786,6 +803,41 @@ describe('custom model settings in the preserved vendor preload', () => {
       maxOutputTokens: 2048,
       supportsVision: false,
     });
+  });
+
+  it('marks already-added choices and supports New only / Free only discovery filters', async () => {
+    const f = await fixture();
+    f.handlers['storage:discover-models'] = () => ({
+      success: true,
+      models: [
+        { id: 'model-a', displayName: 'Primary' },
+        { id: 'stealth/tinsel-alpha:free', displayName: 'Tinsel Alpha' },
+        { id: 'paid-pro', displayName: 'Paid Pro' },
+      ],
+    });
+    await f.click('Discover models');
+    const dialog = f.document.querySelector('[role="dialog"]')!;
+    const fetchButton = Array.from(dialog.querySelectorAll('button')).find((b) => b.textContent === 'Fetch provider models')!;
+    const advancedDetails = Array.from(dialog.querySelectorAll('details')).find((d) =>
+      d.textContent?.includes('Advanced settings'),
+    )!;
+    expect(fetchButton.compareDocumentPosition(advancedDetails) & f.dom.window.Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    await f.click('Fetch provider models');
+    expect(f.document.querySelector('.agy-discovery')!.textContent).toContain('Primary · model-a (added)');
+    expect(f.document.querySelectorAll('.agy-choice')).toHaveLength(3);
+
+    await f.click('New only');
+    expect(f.document.querySelectorAll('.agy-choice')).toHaveLength(2);
+    expect(f.document.querySelector('.agy-discovery')!.textContent).not.toContain('model-a');
+
+    await f.click('Free only');
+    expect(f.document.querySelectorAll('.agy-choice')).toHaveLength(1);
+    expect(f.document.querySelector('.agy-discovery')!.textContent).toContain('stealth/tinsel-alpha:free');
+
+    await f.click('Select filtered');
+    await f.click('Add selected');
+    expect(f.getModels().some((value) => value.externalModelName === 'stealth/tinsel-alpha:free')).toBe(true);
   });
 
   it('uses the redacted export endpoint and imports base64 without parsing it as JSON in the renderer', async () => {

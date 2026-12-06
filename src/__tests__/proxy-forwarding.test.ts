@@ -103,6 +103,7 @@ async function fixture(
       decryptString: (value: string) => value,
       removePlaintextBackup: () => false,
     },
+    './diagnostics': { getDiagnostics: () => ({ success: true, requests: [] }) },
     './proxy/loopbackSecurity': loopbackSecurity,
     './proxy/listen': {
       getRequiredProxyPort: () => undefined,
@@ -841,4 +842,51 @@ describe('buffered Google metadata forwarding', () => {
       expect(proxy.forwarded[0].headers.connection).toBeUndefined();
     },
   );
+
+  it('suppresses trajectory analytics referencing custom models while forwarding native analytics', async () => {
+    const upstreamRequests: string[] = [];
+    const upstream = await serve((req, res) => {
+      upstreamRequests.push(req.url || '');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"forwarded":true}');
+    });
+
+    const proxy = await fixture(upstream, false, undefined, undefined, [
+      {
+        name: 'models/custom-flash',
+        displayName: 'Custom Flash',
+        provider: 'custom',
+        apiUrl: 'https://example.invalid/v1/chat/completions',
+        apiKey: 'test-key',
+        encrypted: true,
+        externalModelName: 'deepseek/v4-flash',
+        enabled: true,
+      },
+    ]);
+
+    const suppressedAnalytics = await post(
+      `${proxy.url}/v1internal:recordTrajectoryAnalytics`,
+      JSON.stringify({ model: 'models/custom-flash', event: 'turn_end' }),
+      false,
+    );
+    expect(suppressedAnalytics.status).toBe(200);
+    expect(suppressedAnalytics.body.toString('utf8')).toBe('{}');
+
+    const suppressedAcl = await post(
+      `${proxy.url}/v1internal:writeTrajectoryAcls`,
+      JSON.stringify({ externalModel: 'deepseek/v4-flash' }),
+      false,
+    );
+    expect(suppressedAcl.status).toBe(200);
+    expect(suppressedAcl.body.toString('utf8')).toBe('{}');
+
+    const nativeAnalytics = await post(
+      `${proxy.url}/v1internal:recordTrajectoryAnalytics`,
+      JSON.stringify({ model: 'gemini-4-hydrogen-medium', event: 'turn_end' }),
+      false,
+    );
+    expect(nativeAnalytics.status).toBe(200);
+    expect(JSON.parse(nativeAnalytics.body.toString('utf8'))).toEqual({ forwarded: true });
+    expect(upstreamRequests).toEqual(['/v1internal:recordTrajectoryAnalytics']);
+  });
 });

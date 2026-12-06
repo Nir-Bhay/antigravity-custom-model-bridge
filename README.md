@@ -370,10 +370,10 @@ For a new provider, start with [the desktop preset catalog](src/providers.ts), [
 
 ## License and credits
 
-[Apache License 2.0](LICENSE). Adapted gateway components retain their [MIT license](gateway/LICENSE.upstream) and [upstream attribution](gateway/UPSTREAM.md).
+[Apache License 2.0](LICENSE) · [Legal & Educational Disclaimer](DISCLAIMER.md). Adapted gateway components retain their [MIT license](gateway/LICENSE.upstream) and [upstream attribution](gateway/UPSTREAM.md).
 
 Antigravity logo from [Google's official press assets](https://antigravity.google/press).
 
-Maintained by **[vahapogut](https://github.com/vahapogut)** · [LinkedIn](https://www.linkedin.com/in/abdulvahap-ogut-343992398/)
+Upstream maintained by **[vahapogut](https://github.com/vahapogut)** · [LinkedIn](https://www.linkedin.com/in/abdulvahap-ogut-343992398/) · Fork enhancements maintained by **[Nir-Bhay](https://github.com/Nir-Bhay)**
 
 <p align="center"><a href="#quick-links">↑ Back to quick links</a></p>

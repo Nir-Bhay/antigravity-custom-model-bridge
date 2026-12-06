@@ -83,6 +83,50 @@ describe('subagent routing at the common Gemini boundary', () => {
     expect(bridge.prepareRequest(child(prompt(emitted), 'a'), resolve).modelName).toBe('custom-a');
   });
 
+  it.each(['flash_lite', 'flash', 'pro'] as const)(
+    'leaves an explicit %s tier untouched unless the model opted in',
+    (tier) => {
+      const bridge = new SubagentRoutingBridge();
+      const context = bridge.prepareRequest(parent(), resolve).context;
+      const emitted = bridge.rewriteCandidate(candidate([tier]), context, resolve);
+      // Default: an explicit tier is the caller's choice and must survive unchanged.
+      expect(call(emitted).args.Subagents[0]).toEqual({ Model: tier, Prompt: 'Task 0' });
+      expect(prompt(emitted)).toBe('Task 0');
+      // No marker was issued, so no child request can be routed to a custom model.
+      expect(bridge.prepareRequest(child('Task 0', 'child'), resolve).modelName).toBeUndefined();
+    },
+  );
+
+  it.each(['flash_lite', 'flash', 'pro'] as const)(
+    'redirects an explicit %s tier to the parent model when the model opted in',
+    (tier) => {
+      const bridge = new SubagentRoutingBridge();
+      const context = bridge.prepareRequest(parent(), resolve, 'custom-a', { redirectNativeTiers: true }).context;
+      const emitted = bridge.rewriteCandidate(candidate([tier]), context, resolve);
+      // A built-in tier would leave the proxy and spend Google quota, so it runs here instead.
+      expect(call(emitted).args.Subagents[0].Model).toBe('inherit');
+      expect(prompt(emitted)).toMatch(/\[antigravity-subagent-route:[0-9a-f-]{36}\]$/);
+      expect(bridge.prepareRequest(child(prompt(emitted), 'child'), resolve).modelName).toBe('custom-a');
+    },
+  );
+
+  it('does not redirect a tier when the parent has no custom model of its own', () => {
+    const bridge = new SubagentRoutingBridge();
+    // A native parent has no modelName, so there is nothing to redirect to.
+    const context = bridge.prepareRequest(parent(), resolve, undefined, { redirectNativeTiers: true }).context;
+    const emitted = bridge.rewriteCandidate(candidate(['pro']), context, resolve);
+    expect(call(emitted).args.Subagents[0]).toEqual({ Model: 'pro', Prompt: 'Task 0' });
+  });
+
+  it('keeps custom-model selection working when the redirect is on', () => {
+    const bridge = new SubagentRoutingBridge();
+    const context = bridge.prepareRequest(parent(), resolve, 'custom-a', { redirectNativeTiers: true }).context;
+    const emitted = bridge.rewriteCandidate(candidate(['custom-b']), context, resolve);
+    // An explicit custom model is already what the caller asked for.
+    expect(call(emitted).args.Subagents[0].Model).toBe('inherit');
+    expect(bridge.prepareRequest(child(prompt(emitted), 'child'), resolve).modelName).toBe('custom-b');
+  });
+
   it.each(['google', 'openai', 'anthropic'])(
     'restores intended Model and Prompt before replay through %s',
     (provider) => {
@@ -594,6 +638,30 @@ describe('subagent routing at the common Gemini boundary', () => {
     }[];
     expect(tools[0].functionDeclarations[0].parameters.properties.Model.enum).toBeUndefined();
     expect(tools[0].functionDeclarations[0].parameters.properties.Model.description).toContain('exact saved name');
+    // The default hint warns that a tier fails, because it does.
+    expect(tools[0].functionDeclarations[0].parameters.properties.Model.description).toContain('quota error');
+  });
+
+  it('stops warning against a tier in the tool schema once the model redirects it', () => {
+    const bridge = new SubagentRoutingBridge();
+    const flatSchema = {
+      type: 'object',
+      properties: {
+        Model: { type: 'string', enum: ['inherit', 'flash_lite', 'flash', 'pro'] },
+        Prompt: { type: 'string' },
+      },
+    };
+    const body: GeminiBody = {
+      ...parent(),
+      tools: [{ functionDeclarations: [{ name: 'invoke_subagent', parameters: flatSchema }] }],
+    };
+    const prepared = bridge.prepareRequest(body, resolve, 'custom-a', { redirectNativeTiers: true }).body;
+    const tools = prepared.tools as { functionDeclarations: { parameters?: typeof flatSchema }[] }[];
+    const description = tools[0].functionDeclarations[0].parameters.properties.Model.description as string;
+    // Telling the agent a tier is fatal while the proxy quietly routes it would be a lie.
+    expect(description).not.toContain('quota error');
+    expect(description).toContain('redirected');
+    expect(description).toContain('exact saved name');
   });
 
   it('rewrites and routes flat invoke_subagent tool calls and restores history', () => {

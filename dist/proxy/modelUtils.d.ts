@@ -53,6 +53,17 @@ export declare function nativeModelExperiments(model: CustomModelConfig): {
  * itself always use detectModelCapabilities() and the real context window.
  */
 export declare function nativeCatalogCapabilities(model: CustomModelConfig): ModelCapabilities;
+export interface InferredModelMetadata {
+    contextWindow?: number;
+    maxOutputTokens?: number;
+    supportsThinking?: boolean;
+    supportsVision?: boolean;
+}
+/**
+ * Infers known context/output limits and capabilities for recognized 2026 model families
+ * when upstream `/models` endpoints omit metadata. Returns empty metadata for unknown IDs.
+ */
+export declare function inferKnownModelMetadata(id: string, displayName?: string): InferredModelMetadata;
 /**
  * Detects model capabilities from a custom model config object.
  */
