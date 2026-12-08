@@ -162,6 +162,14 @@ node scripts/deploy.mjs --resources "/path/to/Antigravity/resources"
 
 `--resources` accepts a Resources directory, an installation directory, or a macOS `.app` directory. Unknown layouts are rejected before application files are replaced.
 
+If you would rather not close the app by hand, let the installer wait for it:
+
+```sh
+node scripts/deploy-when-closed.mjs
+```
+
+It polls `app.asar` until the running Antigravity releases the file, then runs the same installer with the same checks. Add `--timeout MINUTES` to stop waiting, or `--check` to verify only. Nothing is written while the app is open.
+
 <details>
 <summary><strong>Platform wrappers and the optional Windows endpoint patch</strong></summary>
 

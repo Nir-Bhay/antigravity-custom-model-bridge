@@ -191,12 +191,54 @@ function stateHome(options = {}) {
  * installation: a full copy inside it made the vendor updater fail on paths longer than the
  * Windows limit, and the updater replaces that directory anyway (#66).
  */
+function canonicalPath(target) {
+  if (!exists(target)) return path.resolve(target);
+  // Windows keeps the casing it was given on the command line, and the default search paths
+  // are spelled in lowercase. Two spellings of one installation would otherwise hash to two
+  // different state directories, so the second deployment would miss the backup of the first
+  // and refuse to run with "already patched". The native resolver returns the on-disk casing.
+  try {
+    return process.platform === 'win32' ? fs.realpathSync.native(target) : fs.realpathSync(target);
+  } catch {
+    return fs.realpathSync(target);
+  }
+}
 export function stateDirectory(resources, options = {}) {
   // One directory per installation, however it is reached: macOS exposes /private/var as /var,
   // and an app path may lead through a link. The installer itself works on the resolved path.
-  const canonical = exists(resources) ? fs.realpathSync(resources) : path.resolve(resources);
+  const canonical = canonicalPath(resources);
   const key = createHash('sha256').update(canonical).digest('hex').slice(0, 16);
-  return path.join(stateHome(options), 'deployments', key);
+  const directory = path.join(stateHome(options), 'deployments', key);
+  if (exists(path.join(directory, 'state.json'))) return directory;
+  const adopted = adoptExistingDeployment(canonical, options);
+  return adopted || directory;
+}
+/**
+ * State written before the casing fix may live under a key that no longer matches. Reuse it
+ * when its recorded installation path is the same path spelled differently, so a patched app
+ * still finds its verified original instead of failing.
+ */
+function adoptExistingDeployment(canonical, options) {
+  if (process.platform !== 'win32') return null;
+  const root = path.join(stateHome(options), 'deployments');
+  let names;
+  try {
+    names = fs.readdirSync(root);
+  } catch {
+    return null;
+  }
+  const wanted = canonical.toLowerCase();
+  for (const name of names) {
+    const candidate = path.join(root, name);
+    let recorded;
+    try {
+      recorded = JSON.parse(fs.readFileSync(path.join(candidate, 'state.json'), 'utf8')).resources;
+    } catch {
+      continue;
+    }
+    if (typeof recorded === 'string' && recorded.toLowerCase() === wanted) return candidate;
+  }
+  return null;
 }
 /** Removes the restore data of an installation, wherever this or an earlier version kept it. */
 export function removeRestoreData(resources, options = {}) {
@@ -589,6 +631,8 @@ export async function deploy(options = {}, operations = {}) {
         backupId: backupId(version, original),
         original,
         patched: fingerprint(candidateRoot),
+        // Recorded so an installation reached through another casing still finds this state.
+        resources: canonicalPath(resources),
       };
       originalBackup = path.join(meta, 'backups', nextState.backupId);
       assertNoLinks(home, originalBackup);
