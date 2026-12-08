@@ -260,6 +260,18 @@ export function applyRequestOptions(
     result.generationConfig = generation;
   } else {
     result.stream = stream;
+    if (format === 'openai' && model.supportsThinking !== true && Array.isArray(result.messages)) {
+      // Non-thinking OpenAI-compatible routers (such as Arena Claude or CommandCode Beam)
+      // reject an empty reasoning_content field on assistant tool-call turns with HTTP 400.
+      result.messages = result.messages.map((entry) => {
+        if (!entry || typeof entry !== 'object') return entry;
+        const message = entry as Record<string, unknown>;
+        if (message.role !== 'assistant' || message.reasoning_content !== '') return entry;
+        const cleaned = { ...message };
+        delete cleaned.reasoning_content;
+        return cleaned;
+      });
+    }
     if (model.maxOutputTokens !== undefined) {
       const key = format === 'openai' && result.max_completion_tokens !== undefined ? 'max_completion_tokens' : 'max_tokens';
       const requested = Number(result[key]);

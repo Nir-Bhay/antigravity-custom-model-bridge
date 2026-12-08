@@ -383,4 +383,24 @@ describe('compaction across real proxy transports', () => {
     expect(fallback.compactionReasoningEffort).toBe('high');
     expect(fallback.thinkingBudget).toBe(16000);
   });
+
+  it('strips empty reasoning_content on non-thinking OpenAI models but keeps it on thinking models', () => {
+    const messages = [
+      { role: 'user', content: 'Hi' },
+      { role: 'assistant', content: null, reasoning_content: '', tool_calls: [{ id: 'c1' }] },
+      { role: 'assistant', content: 'Done', reasoning_content: 'actual thought' },
+    ];
+    const nonThinking = applyRequestOptions({ messages }, model({ supportsThinking: false }), 'openai', false);
+    expect(nonThinking.messages).toEqual([
+      { role: 'user', content: 'Hi' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c1' }] },
+      { role: 'assistant', content: 'Done', reasoning_content: 'actual thought' },
+    ]);
+
+    const unsetThinking = applyRequestOptions({ messages }, model({}), 'openai', false);
+    expect((unsetThinking.messages as Record<string, unknown>[])[1]).not.toHaveProperty('reasoning_content');
+
+    const thinkingModel = applyRequestOptions({ messages }, model({ supportsThinking: true }), 'openai', false);
+    expect((thinkingModel.messages as Record<string, unknown>[])[1]).toHaveProperty('reasoning_content', '');
+  });
 });
