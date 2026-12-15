@@ -1,7 +1,15 @@
 @echo off
-REM Double-click after closing Antigravity to apply the pending addon build.
-REM The installer refuses to run while the app holds app.asar open.
+REM Double-click to close Antigravity, apply the pending addon build, and reopen it.
 cd /d "%~dp0"
-node scripts\deploy-when-closed.mjs --timeout 15
+echo Closing Antigravity...
+taskkill /F /IM Antigravity.exe /T >nul 2>&1
+taskkill /F /IM language_server.exe /T >nul 2>&1
+timeout /t 2 /nobreak >nul
+node scripts\deploy-when-closed.mjs --timeout 2
+if %ERRORLEVEL% EQU 0 (
+  echo.
+  echo Reopening Antigravity...
+  start "" "%LOCALAPPDATA%\Programs\Antigravity\Antigravity.exe"
+)
 echo.
 pause
