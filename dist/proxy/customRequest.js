@@ -213,6 +213,28 @@ function toolSchemaErrorHint(body) {
         ? ` Tool schema rejected; check non-negative integer constraints (${bounds.join(', ')}).`
         : ' Tool schema rejected; check the declared parameter types and constraints.';
 }
+/** Extract a short, credential-scrubbed error summary for local diagnostics logs. */
+function summarizeErrorBody(body) {
+    if (!body)
+        return '';
+    let text = body;
+    if (text.startsWith('{') || text.startsWith('[')) {
+        try {
+            const data = JSON.parse(text);
+            const parts = [data?.error?.code, data?.error?.message, data?.message].filter((value) => typeof value === 'string' && value.length > 0);
+            if (parts.length)
+                text = parts.join(': ');
+        }
+        catch {
+            // Keep bounded raw text when not valid JSON.
+        }
+    }
+    return text
+        .replace(/\b(?:Bearer\s+)?(?:sk-|ak_|gho_|ghp_|AIza)[A-Za-z0-9._-]{6,}/gi, '[redacted]')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 200);
+}
 function delay(ms, signal) {
     return new Promise((resolve, reject) => {
         if (signal.aborted) {
@@ -524,6 +546,11 @@ async function runCustomModelRequest(res, primary, originalBody, isStream, allMo
                             : undefined;
                         const retryAfter = decision?.retryAfterMs ?? (0, requestOptions_1.parseRetryAfter)(upstream.headers['retry-after']);
                         const hint = status === 400 || status === 422 ? toolSchemaErrorHint(errorBody) : '';
+                        if (status === 400 || status === 422) {
+                            const summary = summarizeErrorBody(errorBody);
+                            if (summary)
+                                electron_log_1.default.warn(`[Proxy] Upstream HTTP ${status} detail on ${model.name}: ${summary}`);
+                        }
                         upstream.destroy();
                         throw new UpstreamError(`${cloudCode
                             ? decision && status === 403
