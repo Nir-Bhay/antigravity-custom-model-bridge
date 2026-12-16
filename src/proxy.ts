@@ -1101,6 +1101,7 @@ function handleCustomModelRequest(
   body: GeminiRequestBody,
   isStream: boolean,
   cloudEnvelope = true,
+  precomputedRouting?: ReturnType<typeof subagentRouting.prepareRequest>,
 ): void {
   if (res.destroyed || res.writableEnded || rejectDuringShutdown(res)) return;
   void runCustomModelRequest(
@@ -1110,6 +1111,8 @@ function handleCustomModelRequest(
     isStream,
     loadCustomModels(),
     cloudEnvelope,
+    'request',
+    precomputedRouting,
   );
 }
 
@@ -1687,7 +1690,14 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
               req.headers as Record<string, string | string[] | undefined>,
               res,
             ).then(() => {
-              handleCustomModelRequest(res, matchedCustomModel, prepared.body as GeminiRequestBody, isStream);
+              handleCustomModelRequest(
+                res,
+                matchedCustomModel,
+                prepared.body as GeminiRequestBody,
+                isStream,
+                true,
+                prepared,
+              );
             });
             return;
           }
@@ -1767,6 +1777,7 @@ function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): voi
               prepared.body as GeminiRequestBody,
               isStandardStream,
               false,
+              prepared,
             );
           });
           return;

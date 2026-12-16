@@ -265,17 +265,20 @@ export async function runCustomModelRequest(
   allModels: CustomModel[],
   cloudEnvelope = true,
   kind: 'request' | 'generation-test' = 'request',
+  precomputedRouting?: ReturnType<typeof subagentRouting.prepareRequest>,
 ): Promise<void> {
   const resolveSubagent = (selector: string) => resolveConfiguredSubagentModel(allModels, selector)?.name;
   let prepared: ReturnType<typeof subagentRouting.prepareRequest>;
   try {
-    prepared = subagentRouting.prepareRequest(originalBody, resolveSubagent, primary.name, {
-      // A built-in Google tier subagent leaves the proxy and spends Google quota, which is
-      // the known subagent failure. Redirecting is opt-in per model, because an explicit
-      // tier choice must never be silently overridden for everyone.
-      redirectNativeTiers: primary.redirectNativeSubagents === true,
-    });
-    originalBody = prepared.body;
+    prepared =
+      precomputedRouting ??
+      subagentRouting.prepareRequest(originalBody, resolveSubagent, primary.name, {
+        // A built-in Google tier subagent leaves the proxy and spends Google quota, which is
+        // the known subagent failure. Redirecting is opt-in per model, because an explicit
+        // tier choice must never be silently overridden for everyone.
+        redirectNativeTiers: primary.redirectNativeSubagents === true,
+      });
+    originalBody = precomputedRouting ? originalBody : prepared.body;
     if (prepared.modelName) primary = resolveConfiguredSubagentModel(allModels, prepared.modelName)!;
   } catch (error) {
     res.writeHead(error instanceof SubagentRoutingError ? error.status : 400, { 'Content-Type': 'application/json' });

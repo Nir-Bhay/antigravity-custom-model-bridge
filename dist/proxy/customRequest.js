@@ -281,17 +281,19 @@ function buildFallbackChain(primary, allModels) {
     return chain;
 }
 /** The sole retry/fallback owner; nothing is retried after any model output was received. */
-async function runCustomModelRequest(res, primary, originalBody, isStream, allModels, cloudEnvelope = true, kind = 'request') {
+async function runCustomModelRequest(res, primary, originalBody, isStream, allModels, cloudEnvelope = true, kind = 'request', precomputedRouting) {
     const resolveSubagent = (selector) => (0, subagentModels_1.resolveConfiguredSubagentModel)(allModels, selector)?.name;
     let prepared;
     try {
-        prepared = subagentRouting_1.subagentRouting.prepareRequest(originalBody, resolveSubagent, primary.name, {
-            // A built-in Google tier subagent leaves the proxy and spends Google quota, which is
-            // the known subagent failure. Redirecting is opt-in per model, because an explicit
-            // tier choice must never be silently overridden for everyone.
-            redirectNativeTiers: primary.redirectNativeSubagents === true,
-        });
-        originalBody = prepared.body;
+        prepared =
+            precomputedRouting ??
+                subagentRouting_1.subagentRouting.prepareRequest(originalBody, resolveSubagent, primary.name, {
+                    // A built-in Google tier subagent leaves the proxy and spends Google quota, which is
+                    // the known subagent failure. Redirecting is opt-in per model, because an explicit
+                    // tier choice must never be silently overridden for everyone.
+                    redirectNativeTiers: primary.redirectNativeSubagents === true,
+                });
+        originalBody = precomputedRouting ? originalBody : prepared.body;
         if (prepared.modelName)
             primary = (0, subagentModels_1.resolveConfiguredSubagentModel)(allModels, prepared.modelName);
     }
